@@ -93,7 +93,7 @@ class VA_Server:
 
         self.use_icl_model = bool(getattr(job_config, 'use_icl_model', False))
         self.transformer = load_transformer(
-            resolve_model_component(model_root, 'transformer'),
+            getattr(job_config, 'transformer_path', '') or resolve_model_component(model_root, 'transformer'),
             torch_dtype=self.dtype,
             torch_device=self.device,
             disable_mcp=not self.use_icl_model,
@@ -532,8 +532,13 @@ class VA_Server:
         logger.info(f"[ICL] encoded latent={tuple(latent.shape)} from {video_path}")
         return latent, None
 
-    def _cache_icl_context(self, video_path, latent_path):
+    def _cache_icl_context(self, video_path, latent_path, text_emb_path=""):
         latent, text_emb = self._load_or_encode_icl(video_path, latent_path)
+        if text_emb_path:
+            text_emb = torch.load(text_emb_path, map_location='cpu', weights_only=True)
+            if text_emb.shape != (512, 4096) or not torch.isfinite(text_emb).all():
+                raise ValueError(f"Invalid native ICL text embedding: {text_emb_path}")
+            text_emb = text_emb.unsqueeze(0)
         expected_channels = len(self.vae.config.latents_mean)
         if latent.shape[1] != expected_channels:
             raise ValueError(
@@ -592,6 +597,7 @@ class VA_Server:
         icl_latent_path,
         video_guidance_scale,
         icl_guidance_scale,
+        icl_text_emb_path="",
     ):
         if not prompt:
             raise ValueError("Robotwin ICL inference requires a prompt")
@@ -649,7 +655,10 @@ class VA_Server:
             else self.prompt_embeds
         )
         if self.use_icl:
-            self._cache_icl_context(icl_video_path, icl_latent_path)
+            if icl_text_emb_path:
+                self._cache_icl_context(icl_video_path, icl_latent_path, icl_text_emb_path)
+            else:
+                self._cache_icl_context(icl_video_path, icl_latent_path)
         self.streaming_vae.clear_cache()
         if self.streaming_vae_half is not None:
             self.streaming_vae_half.clear_cache()
@@ -898,6 +907,7 @@ class VA_Server:
         icl_latent_path="",
         video_guidance_scale=None,
         icl_guidance_scale=None,
+        icl_text_emb_path="",
     ):
         if self.use_icl_model:
             return self._reset_icl(
@@ -911,6 +921,7 @@ class VA_Server:
                 self.job_config.icl_guidance_scale
                 if icl_guidance_scale is None
                 else icl_guidance_scale,
+                icl_text_emb_path=icl_text_emb_path,
             )
         logger.info('Reset.')
         self.use_cfg = (self.job_config.guidance_scale > 1) or (self.job_config.action_guidance_scale > 1)
@@ -1153,6 +1164,7 @@ class VA_Server:
                     use_icl=bool(obs.get("use_icl", True)),
                     icl_video_path=obs.get("icl_video_path", ""),
                     icl_latent_path=obs.get("icl_latent_path", ""),
+                    icl_text_emb_path=obs.get("icl_text_emb_path", ""),
                     video_guidance_scale=obs.get(
                         "video_guidance_scale", self.job_config.guidance_scale
                     ),

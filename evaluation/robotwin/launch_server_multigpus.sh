@@ -4,7 +4,7 @@ set -euo pipefail
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 ZERO_WAM_ROOT=$(cd "${SCRIPT_DIR}/../.." && pwd -P)
 
-: "${MODEL_PATH:?Set MODEL_PATH to the released zero-wam-posttrain-robotwin model root}"
+: "${MODEL_PATH:?Set MODEL_PATH to the model root containing VAE and tokenizer (optionally set TRANSFORMER_PATH to trained weights)}"
 
 START_PORT=${START_PORT:-29556}
 MASTER_PORT=${MASTER_PORT:-29661}

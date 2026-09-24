@@ -1,5 +1,5 @@
 # Copyright 2024-2025 The Robbyant Team Authors. All rights reserved.
-"""LeRobot latent dataset with one paired human-video ICL condition.
+"""LeRobot latent dataset with one paired video ICL condition.
 
 This loader supports one LeRobot sample and one paired human-video condition
 per item.
@@ -74,6 +74,8 @@ def load_icl_manifest(path):
         if exact_key:
             exact_index.setdefault(exact_key, sample)
         if episode_key:
+            if payload.get('strict') and episode_key in episode_index:
+                raise ValueError(f"Duplicate query episode in {path}: {episode_key}")
             episode_index.setdefault(episode_key, sample)
     if not episode_index:
         raise ValueError(f"No valid ICL pairs found in {path}")
@@ -175,13 +177,29 @@ class ICLLeRobotLatentDataset(LatentLeRobotDataset):
             config.icl_manifest_path
         )
         self.human_latent_path = Path(config.human_latent_path)
+        self.use_icl = bool(getattr(config, 'use_icl', True))
+        self.strict_manifest = bool(getattr(config, 'strict_manifest', False))
         super().__init__(repo_id=repo_id, config=config, latent_root=latent_root)
+        if self.strict_manifest:
+            expected = {key for key in self._icl_episode_index if key.startswith(self.root.name + '/')}
+            matched = {_episode_key_without_interval(self._candidate_keys(meta)[1])
+                       for meta in self.new_metas if self._lookup_icl_sample(meta) is not None}
+            if expected != matched:
+                raise ValueError(f"Missing query latents in {self.root}: {sorted(expected - matched)}")
+            for key in expected:
+                sample = self._icl_episode_index[key]
+                paths = [Path(sample['target_text_emb_path'])]
+                if self.use_icl:
+                    paths.extend([self._human_latent_candidate(sample), Path(sample['demo_text_emb_path'])])
+                for path in paths:
+                    if not path.is_file():
+                        raise FileNotFoundError(path)
         self.new_metas = [
             meta
             for meta in self.new_metas
             if (
                 (sample := self._lookup_icl_sample(meta)) is not None
-                and self._human_latent_candidate(sample).is_file()
+                and (not self.use_icl or self._human_latent_candidate(sample).is_file())
             )
         ]
         if not self.new_metas:
@@ -219,8 +237,8 @@ class ICLLeRobotLatentDataset(LatentLeRobotDataset):
 
     def _lookup_icl_sample(self, meta):
         embedded_sample = meta.get("icl")
-        if isinstance(embedded_sample, dict) and embedded_sample.get(
-            "human_video_path"
+        if isinstance(embedded_sample, dict) and (
+            embedded_sample.get("human_video_path") or embedded_sample.get("demo_latent_path")
         ):
             return embedded_sample
         exact_keys, episode_key = self._candidate_keys(meta)
@@ -233,6 +251,11 @@ class ICLLeRobotLatentDataset(LatentLeRobotDataset):
         )
 
     def _human_latent_candidate(self, sample):
+        if sample.get('demo_latent_path'):
+            path = Path(sample['demo_latent_path'])
+            if not path.is_absolute():
+                raise ValueError('Explicit demo_latent_path must be absolute')
+            return path
         human_video = _normalize_path(sample.get("human_video_path", ""))
         parts = [part for part in human_video.split("/") if part]
         run_index = next(
@@ -282,6 +305,21 @@ class ICLLeRobotLatentDataset(LatentLeRobotDataset):
         # Wan pth files already contain model-normalized latents.
         return latent.contiguous(), payload["text_emb"]
 
+    @staticmethod
+    def _load_instruction_embedding(path):
+        embedding = torch.load(path, map_location='cpu', weights_only=True)
+        if embedding.shape != (512, 4096) or not torch.isfinite(embedding).all():
+            raise ValueError(f"Invalid native UMT5 instruction embedding: {path}")
+        return embedding
+
+    def _get_range_latent_data(self, meta):
+        data = super()._get_range_latent_data(meta)
+        sample = self._lookup_icl_sample(meta)
+        if sample and sample.get('target_text_emb_path'):
+            # Inject before the native text dropout, which still runs exactly once.
+            data[f'{self.used_video_keys[0]}.local_instruction_emb'] = self._load_instruction_embedding(sample['target_text_emb_path'])
+        return data
+
     def __getitem__(self, idx):
         idx %= len(self.new_metas)
         meta = self.new_metas[idx]
@@ -289,8 +327,13 @@ class ICLLeRobotLatentDataset(LatentLeRobotDataset):
         if sample is None:
             raise RuntimeError("ICL manifest index changed after dataset initialization")
         item = super().__getitem__(idx)
+        item['icl_sample_id'] = str(sample.get('sample_id', ''))
+        if not self.use_icl:
+            return item
         human_latent_file = self._human_latent_file(sample)
         icl_latents, icl_text_emb = self._load_human_latent(human_latent_file)
+        if sample.get('demo_text_emb_path'):
+            icl_text_emb = self._load_instruction_embedding(sample['demo_text_emb_path'])
         item.update(
             icl_latents=icl_latents,
             icl_text_emb=icl_text_emb,

@@ -2,20 +2,19 @@
 import argparse
 from copy import deepcopy
 import os
+import time
+import random
+from datetime import datetime, timezone
+from uuid import uuid4
+import numpy as np
 from pathlib import Path
 import wandb
 
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
-from torch.utils.data import DataLoader, DistributedSampler
+from torch.utils.data import DataLoader, DistributedSampler, Subset
 from tqdm import tqdm
-from torch.distributed.checkpoint.state_dict import (
-    get_model_state_dict,
-    get_optimizer_state_dict,
-    set_optimizer_state_dict,
-    StateDictOptions,
-)
 from safetensors.torch import save_file
 from huggingface_hub import split_torch_state_dict_into_shards
 import json
@@ -53,6 +52,7 @@ from .dataset import (
     parse_dataset_mixture,
 )
 from .mcp import shift_latents_for_mcp, validate_mcp_settings
+from .training_runtime import TrainingRuntime
 import gc
 
 
@@ -98,6 +98,7 @@ def _build_dataset_sources(config, args, rank, local_rank, world_size):
         dataset_config.empty_emb_path = config.empty_emb_path
         dataset_config.init_worker = config.init_worker
         dataset_config.cfg_prob = config.droptext_target
+        dataset_config.use_icl = bool(getattr(config, 'use_icl', True))
         dataset_config.rank = rank
         dataset_config.local_rank = local_rank
         dataset_config.world_size = world_size
@@ -158,7 +159,7 @@ def _save_sharded_safetensors(state_dict, output_dir, max_shard_size="3GB"):
             json.dump(index, handle, indent=2)
 
 
-class Trainer:
+class Trainer(TrainingRuntime):
     @staticmethod
     def _resolve_transformer_path(path):
         transformer_path = Path(resolve_model_component(path, 'transformer'))
@@ -170,18 +171,39 @@ class Trainer:
 
     def __init__(self, config):
         if config.enable_wandb and config.rank == 0:
-            wandb.login(host=os.environ['WANDB_BASE_URL'], key=os.environ['WANDB_API_KEY'])
+            output_dir = Path(config.save_root)
+            output_dir.mkdir(parents=True, exist_ok=True)
+            if not getattr(config, 'resume_from', '') and (output_dir/'train_metrics.jsonl').exists():
+                raise FileExistsError('Run already has training metrics; choose a new run name or resume its checkpoint')
+            api_key = os.environ.get('WANDB_API_KEY')
+            if not api_key:
+                api_key = Path(config.wandb_api_key_file).read_text().strip()
+            if not api_key:
+                raise ValueError('W&B API key is empty')
+            wandb.login(host=os.environ.get('WANDB_BASE_URL', 'https://api.wandb.ai'), key=api_key)
+            del api_key
             self.wandb = wandb
+            id_path = output_dir/'wandb_run_id.txt'
+            resuming = bool(getattr(config, 'resume_from', ''))
+            run_id = id_path.read_text().strip() if resuming and id_path.is_file() else uuid4().hex
+            # Keep W&B's live sync files on local disk when checkpoints use an OSS mount.
+            wandb_dir = Path(os.environ.get('WANDB_DIR') or output_dir).expanduser().resolve()
+            wandb_dir.mkdir(parents=True, exist_ok=True)
             self.wandb.init(
-                entity=os.environ["WANDB_TEAM_NAME"],
-                project=os.getenv("WANDB_PROJECT", "va_robotwin"),
-                # dir=log_dir,
+                entity=os.environ.get('WANDB_ENTITY') or os.environ.get('WANDB_TEAM_NAME'),
+                project=os.getenv('WANDB_PROJECT', getattr(config, 'wandb_project', 'va_robotwin')),
+                dir=str(wandb_dir),
                 config=config,
                 mode="online",
-                name='test_lln'
-                # name=os.path.basename(os.path.normpath(job_config.job.dump_folder))
+                name=config.run_name,
+                id=run_id,
+                resume='allow' if resuming else 'never',
             )
+            id_path.write_text(run_id+'\n')
             logger.info("WandB logging enabled")
+        # Identical rank-specific seeds for the ICL and no-ICL experiments.
+        seed = int(getattr(config, 'seed', 42)) + config.rank
+        random.seed(seed); np.random.seed(seed); torch.manual_seed(seed); torch.cuda.manual_seed_all(seed)
         self.step = 0
         self.config = config
         self.device = torch.device(f"cuda:{config.local_rank}")
@@ -206,7 +228,7 @@ class Trainer:
         # Load and shard transformer with FSDP
         logger.info("Loading transformer...")
 
-        if hasattr(config, 'resume_from') and config.resume_from:
+        if getattr(config, 'resume_from', '') and not (Path(config.resume_from) / 'distributed').is_dir():
             transformer_path = self._resolve_transformer_path(config.resume_from)
             if config.rank == 0:
                 logger.info(f"Resuming from checkpoint: {transformer_path}")
@@ -338,7 +360,21 @@ class Trainer:
                 train_dataset.index_cache_misses,
             )
             logger.info("Dataset sampling probabilities: %s", mixture)
-        if len(dataset_sources) > 1:
+        sample_id = getattr(config, 'train_sample_id', '')
+        if sample_id:
+            indices = []
+            offset = 0
+            for dataset in train_dataset._datasets:
+                indices.extend(offset + i for i, meta in enumerate(dataset.new_metas)
+                               if dataset._lookup_icl_sample(meta).get('sample_id') == sample_id)
+                offset += len(dataset)
+            if len(indices) != 1:
+                raise ValueError(f'Expected exactly one query for {sample_id}, got {indices}')
+            train_dataset = Subset(train_dataset, indices)
+        limit = int(getattr(config, 'train_sample_limit', 0))
+        if limit:
+            train_dataset = Subset(train_dataset, list(range(min(limit, len(train_dataset)))))
+        if len(dataset_sources) > 1 and not limit and not sample_id:
             train_sampler = DistributedDatasetMixtureSampler(
                 dataset_lengths=train_dataset.dataset_lengths,
                 dataset_weights=train_dataset.dataset_weights,
@@ -346,7 +382,7 @@ class Trainer:
                 rank=config.rank,
                 seed=42,
             )
-        elif config.world_size > 1:
+        else:
             train_sampler = DistributedSampler(
                 train_dataset,
                 num_replicas=config.world_size,
@@ -354,14 +390,13 @@ class Trainer:
                 shuffle=True,
                 seed=42,
             )
-        else:
-            train_sampler = None
         self.train_loader = DataLoader(
             train_dataset,
             batch_size=config.batch_size,
             shuffle=(train_sampler is None), 
             num_workers=config.load_worker,
             sampler=train_sampler,
+            generator=torch.Generator().manual_seed(42 + config.rank),
         )
 
         self.train_scheduler_latent = FlowMatchScheduler(shift=self.config.snr_shift, sigma_min=0.0, extra_one_step=True)
@@ -382,8 +417,11 @@ class Trainer:
 
         self.gradient_accumulation_steps = getattr(config, 'gradient_accumulation_steps', 1)
         self.train_loader_iter = None
-        # if hasattr(config, 'resume_from') and config.resume_from:
-        #     self._load_training_state(config.resume_from)
+        self.batch_offset = 0
+        self.setup_validation()
+        if getattr(config, 'resume_from', ''):
+            self._load_training_state(config.resume_from)
+        self._move_optimizer_moments(to_cpu=True)
     
     def _get_next_batch(self):
         """Get next batch from iterator, reset if epoch is finished."""
@@ -396,9 +434,11 @@ class Trainer:
             # Reset sampler and iterator when epoch finishes
             if hasattr(self.train_loader.sampler, 'set_epoch'):
                 self.train_loader.sampler.set_epoch(self.train_loader.sampler.epoch + 1)
+            self.batch_offset = 0
             self.train_loader_iter = iter(self.train_loader)
             batch = next(self.train_loader_iter)
         
+        self.batch_offset += 1
         return batch
 
     @torch.no_grad()
@@ -494,7 +534,8 @@ class Trainer:
 
         action_dict['actions_mask'] = batch_dict['actions_mask']
 
-        use_icl = torch.rand(1).item() >= float(self.config.drop_icl)
+        sampled_icl = torch.rand(1).item() >= float(self.config.drop_icl)
+        use_icl = bool(getattr(self.config, 'use_icl', True)) and sampled_icl
         icl_latent_dict = None
         target_text_emb = batch_dict['text_emb']
         target_text_length = target_text_emb.shape[1]
@@ -669,7 +710,7 @@ class Trainer:
         
         should_sync = (batch_idx + 1) % self.gradient_accumulation_steps == 0
         
-        if not should_sync:
+        if not should_sync and not getattr(self.config, 'sync_each_microbatch', False):
             self.transformer.set_requires_gradient_sync(False)
         else:
             self.transformer.set_requires_gradient_sync(True)
@@ -709,6 +750,7 @@ class Trainer:
                 )
             )
             if not skip_optimizer_step:
+                self._move_optimizer_moments(to_cpu=False)
                 self.optimizer.step()
             elif self.config.rank == 0:
                 logger.warning(
@@ -718,6 +760,7 @@ class Trainer:
                 )
             self.lr_scheduler.step()
             self.optimizer.zero_grad()
+            self._move_optimizer_moments(to_cpu=True)
             
             losses['total_norm'] = total_norm
             losses['optimizer_step_skipped'] = skip_optimizer_step
@@ -726,94 +769,6 @@ class Trainer:
             losses['should_log'] = False
 
         return losses
-
-    def save_checkpoint(self,):
-        """Save model checkpoint in the same format as pretrained model."""
-        try:
-            state_dict = get_model_state_dict(
-                self.transformer,
-                options=StateDictOptions(full_state_dict=True, cpu_offload=True),
-            )
-            state_dict_bf16 = _prepare_safetensors_state_dict(state_dict)
-            # optim_state = get_optimizer_state_dict(
-            #         self.transformer, self.optimizer,
-            #         options=StateDictOptions(full_state_dict=True, cpu_offload=True),
-            #     )
-
-            # Only rank 0 saves the checkpoint
-            if self.config.rank == 0:
-                checkpoint_dir = self.save_dir / f"checkpoint_step_{self.step}"
-                checkpoint_dir.mkdir(parents=True, exist_ok=True)
-
-                # Save transformer in the same format as pretrained model
-                transformer_dir = checkpoint_dir / "transformer"
-                transformer_dir.mkdir(parents=True, exist_ok=True)
-
-                logger.info(f"Saving transformer to {transformer_dir}")
-
-                _save_sharded_safetensors(state_dict_bf16, transformer_dir)
-
-                # Save config (copy from original transformer config and update _name_or_path)
-                config_file = transformer_dir / "config.json"
-                config_dict = dict(self.transformer.config)
-                config_dict.pop('_name_or_path', None)
-                with open(config_file, 'w') as f:
-                    json.dump(config_dict, f, indent=2)
-
-                # # Save optimizer state and training metadata in PyTorch format
-                # training_state_path = checkpoint_dir / "training_state.pt"
-                # logger.info(f"Saving training state to {training_state_path}")
-                # torch.save({
-                #     'step': self.step,
-                #     'optimizer_state_dict': optim_state,
-                #     'config': vars(self.config),
-                # }, training_state_path)
-
-                logger.info(f"Checkpoint saved successfully at step {self.step}")
-
-            # Synchronize all processes after saving
-            if dist.is_initialized():
-                dist.barrier()
-
-        except Exception as e:
-            if self.config.rank == 0:
-                logger.error(f"Failed to save checkpoint: {e}")
-                import traceback
-                logger.error(traceback.format_exc())
-            # Ensure all processes stay synchronized even on error
-            if dist.is_initialized():
-                dist.barrier()
-
-    def _load_training_state(self, checkpoint_path):
-        """Load training state (optimizer + step) after FSDP and optimizer creation."""
-        checkpoint_dir = Path(checkpoint_path)
-        training_state_path = checkpoint_dir / "training_state.pt"
-
-        if not training_state_path.exists():
-            if self.config.rank == 0:
-                logger.warning(f"Training state not found: {training_state_path}, starting from step 0")
-            return
-
-        if self.config.rank == 0:
-            logger.info(f"Loading training state from {training_state_path}")
-
-        # All ranks load the training state directly
-        training_state = torch.load(training_state_path, map_location='cpu', weights_only=False)
-
-        # All ranks load optimizer state (required for FSDP)
-        set_optimizer_state_dict(
-            self.transformer, self.optimizer,
-            optim_state_dict=training_state['optimizer_state_dict'],
-            options=StateDictOptions(full_state_dict=True, strict=False)
-        )
-        self.step = training_state.get('step', 0)
-
-        if self.config.rank == 0:
-            logger.info(f"Training state loaded, resuming from step {self.step}")
-
-        # Synchronize all ranks
-        if dist.is_initialized():
-            dist.barrier()
 
     def train(self):
         """Main training loop - train by steps instead of epochs."""
@@ -842,6 +797,7 @@ class Trainer:
             # Get next batch (handles epoch reset automatically)
             batch = self._get_next_batch()
             
+            step_started = time.monotonic()
             losses = self._train_step(batch, step_in_accumulation)
             
             # Accumulate losses for logging
@@ -915,10 +871,19 @@ class Trainer:
                                 log_values[
                                     f'loss_metrics/mcp_depth_{depth + 1}'] = (
                                         mcp_loss_show)
-                        self.wandb.log(log_values, step=self.step)
+                        log_values['optimizer_step_skipped'] = int(losses['optimizer_step_skipped'])
+                        self.wandb.log(log_values, step=self.step + 1, commit=False)
                 
+                if self.config.rank == 0:
+                    with (Path(self.config.save_root) / 'train_metrics.jsonl').open('a') as handle:
+                        handle.write(json.dumps({'step':self.step + 1, 'video_loss':latent_loss_show, 'action_loss':action_loss_show, 'mcp_loss':mcp_total_loss_show, 'mcp_losses':mcp_loss_shows, 'grad_norm':float(losses['total_norm'].item()), 'optimizer_step_skipped':losses['optimizer_step_skipped'], 'learning_rate':lr, 'last_microbatch_seconds':time.monotonic()-step_started, 'peak_memory_gib':torch.cuda.max_memory_allocated()/2**30}) + '\n')
                 self.step += 1
                 
+                interval = int(getattr(self.config, 'validation_interval', 0))
+                if interval and self.step % interval == 0:
+                    self.validate()
+                if self.config.rank == 0 and self.config.enable_wandb:
+                    self.wandb.log({}, step=self.step, commit=True)
                 if self.step % self.config.save_interval == 0:
                     if self.config.rank == 0:
                         logger.info(f"Starting save model at step {self.step}")
@@ -927,6 +892,8 @@ class Trainer:
             if dist.is_initialized():
                 dist.barrier()
 
+        if getattr(self.config, 'save_final', False) and self.step % self.config.save_interval:
+            self.save_checkpoint()
         progress_bar.close()
         logger.info("Training completed!")
 
@@ -937,6 +904,9 @@ def run(args):
 
     overrides = {
         'model_path': args.model_path,
+        'resume_from': args.resume_from,
+        'validation_interval': args.validation_interval,
+        'validation_max_batches': args.validation_max_batches,
         'empty_emb_path': args.empty_emb_path,
         'learning_rate': args.learning_rate,
         'droptext_target': args.droptext_target,
@@ -948,11 +918,21 @@ def run(args):
         'num_steps': args.num_steps,
         'save_interval': args.save_interval,
         'save_root': args.save_root,
+        'use_icl': args.use_icl,
+        'seed': args.seed,
+        'run_name': args.run_name,
+        'wandb_project': args.wandb_project,
+        'wandb_api_key_file': args.wandb_api_key_file,
     }
     for key, value in overrides.items():
         if value is not None:
             config[key] = value
     config.cfg_prob = config.droptext_target
+    if not getattr(config, 'use_icl', True):
+        config.drop_icl = 1.0
+    if not getattr(config, 'run_name', ''):
+        task = 'robotwin_icl' if getattr(config, 'use_icl', True) else 'robotwin_no_icl'
+        config.run_name = task + '_' + datetime.now(timezone.utc).strftime('%Y%m%d')
 
     if args.disable_wandb:
         config.enable_wandb = False
@@ -983,6 +963,8 @@ def run(args):
         trainer = Trainer(config)
         trainer.train()
     finally:
+        if rank == 0 and config.enable_wandb and wandb.run is not None:
+            wandb.finish()
         if dist.is_initialized():
             dist.destroy_process_group()
 
@@ -1040,6 +1022,11 @@ def main():
     parser.add_argument("--learning-rate", type=float, default=None)
     parser.add_argument("--droptext-target", type=float, default=None)
     parser.add_argument("--drop-icl", type=float, default=None)
+    parser.add_argument('--use-icl', action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument('--seed', type=int, default=None)
+    parser.add_argument('--run-name', default=None)
+    parser.add_argument('--wandb-project', default=None)
+    parser.add_argument('--wandb-api-key-file', default=None)
     parser.add_argument("--init-worker", type=int, default=None)
     parser.add_argument("--load-worker", type=int, default=None)
     parser.add_argument("--batch-size", type=int, default=None)
@@ -1048,6 +1035,9 @@ def main():
     parser.add_argument("--num-steps", type=int, default=None)
     parser.add_argument("--save-interval", type=int, default=None)
 
+    parser.add_argument('--resume-from', default=None)
+    parser.add_argument('--validation-interval', type=int, default=None)
+    parser.add_argument('--validation-max-batches', type=int, default=None)
     args = parser.parse_args()
     run(args)
 

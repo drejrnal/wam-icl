@@ -31,6 +31,8 @@ va_robotwin_cfg.model_path = os.environ.get(
     "MODEL_PATH",
     "/path/to/zero-wam-posttrain-robotwin",
 )
+# Keep tokenizer/VAE under MODEL_PATH while loading a trained Transformer export.
+va_robotwin_cfg.transformer_path = os.environ.get('TRANSFORMER_PATH', '')
 _default_empty_text_emb_path = (
     Path(__file__).resolve().parents[1] / 'assets' / 'empty_text_emb.pt'
 )
