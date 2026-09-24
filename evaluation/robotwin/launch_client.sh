@@ -18,19 +18,38 @@ if [[ "${save_root}" != /* ]]; then
     save_root="${ZERO_WAM_ROOT}/${save_root#./}"
 fi
 
+# Robot-demo inference is the default; human mapping remains opt-in.
+case "${USE_ICL:-1}" in
+  1|true) icl_flag=--use-icl ;;
+  0|false) icl_flag=--no-use-icl ;;
+  *) echo 'USE_ICL must be 1/true or 0/false' >&2; exit 2 ;;
+esac
+icl_args=("$icl_flag" --icl_source "${ICL_SOURCE:-robot}"
+  --icl_robot_manifest "${ICL_ROBOT_MANIFEST:-/mnt/oss_models/va_wam_icl/zero-wam/robotwin_demo/icl_demo_train/manifest.json}"
+  --icl_text_root "${ICL_TEXT_ROOT:-/mnt/oss_models/va_wam_icl/zero-wam/robotwin_latents/robotwin_clean/training/text_embeddings}"
+  --icl_repair_plan "${ICL_REPAIR_PLAN:-/mnt/oss_models/va_wam_icl/zero-wam/runs/robotwin_clean/source_repair_plan.json}")
+
+case "${DEMO_FILES_ON_SERVER:-0}" in
+  1|true) icl_args+=(--demo-files-on-server) ;;
+  0|false) ;;
+  *) echo 'DEMO_FILES_ON_SERVER must be 1/true or 0/false' >&2; exit 2 ;;
+esac
+
 export PYTHONPATH="${ZERO_WAM_ROOT}:${ROBOTWIN_ROOT}:${PYTHONPATH:-}"
 cd "${ROBOTWIN_ROOT}"
 
 exec env PYTHONWARNINGS=ignore::UserWarning XLA_PYTHON_CLIENT_MEM_FRACTION=0.9 \
 python -m evaluation.robotwin.eval_policy_client_openpi \
     --config "${ROBOTWIN_ROOT}/policy/ACT/deploy_policy.yml" \
+    --host "${SERVER_HOST:-127.0.0.1}" \
     --port "${PORT}" \
     --save_root "${save_root}" \
-    --video_guidance_scale "${TARGET_TEXT_CFG:--1}" \
+    --video_guidance_scale "${TARGET_TEXT_CFG:-1}" \
     --action_guidance_scale 1 \
     --icl_guidance_scale "${ICL_CFG:-5}" \
     --icl_human_video_map "${ICL_HUMAN_VIDEO_MAP:-${SCRIPT_DIR}/robotwin_icl_human_videos.py}" \
     --icl_latent_root "${ICL_LATENT_ROOT}" \
+    "${icl_args[@]}" \
     --icl_seed "${ICL_SEED:-${seed}}" \
     --test_num "${TEST_NUM}" \
     --overrides \

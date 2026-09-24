@@ -46,6 +46,10 @@ from scipy.spatial.transform import Rotation as R
 import json
 from pathlib import Path
 
+from evaluation.robotwin.robotwin_icl_robot_demos import (
+    DEFAULT_MANIFEST, DEFAULT_TEXT_ROOT, DEFAULT_REPAIR_PLAN,
+    load_robot_demo_pool, select_robot_demo,
+)
 from evaluation.robotwin.websocket_client_policy import WebsocketClientPolicy
 from evaluation.robotwin.test_render import Sapien_TEST
 
@@ -366,9 +370,19 @@ def main(usr_args):
     icl_seed = int(
         usr_args.get("seed", 0) if icl_seed_value is None else icl_seed_value
     )
-    icl_video_mapping = load_icl_human_video_map(
-        usr_args["icl_human_video_map"]
-    )
+    use_icl = bool(usr_args['use_icl'])
+    icl_source = usr_args['icl_source']
+    icl_video_mapping = None
+    robot_demo_pool = None
+    if use_icl:
+        if icl_source == 'robot':
+            robot_demo_pool = load_robot_demo_pool(
+                usr_args['icl_robot_manifest'], usr_args['icl_text_root'],
+                usr_args['icl_repair_plan'], task_name,
+                verify_files=not usr_args['demo_files_on_server'],
+            )
+        else:
+            icl_video_mapping = load_icl_human_video_map(usr_args['icl_human_video_map'])
     icl_latent_root = usr_args["icl_latent_root"]
     episode_offset = int(usr_args.get("episode_offset") or 0)
     instruction_type = 'seen'
@@ -383,6 +397,9 @@ def main(usr_args):
     args["task_config"] = task_config
     args["ckpt_setting"] = ckpt_setting
     args["save_root"] = save_root
+    args['use_icl'] = use_icl
+    args['icl_source'] = icl_source
+    args['robot_demo_pool'] = robot_demo_pool
     args["icl_seed"] = icl_seed
     args["icl_video_mapping"] = icl_video_mapping
     args["icl_latent_root"] = icl_latent_root
@@ -469,7 +486,7 @@ def main(usr_args):
     test_num = usr_args["test_num"]
 
     
-    model = WebsocketClientPolicy(port=usr_args['port'])
+    model = WebsocketClientPolicy(host=usr_args['host'], port=usr_args['port'])
 
     st_seed, suc_num = eval_policy(task_name,
                                    TASK_ENV,
@@ -613,32 +630,25 @@ def eval_policy(task_name,
         succ = False
 
         prompt = TASK_ENV.get_instruction()
-        icl_video_path = select_icl_video(
-            args["icl_video_mapping"],
-            task_name,
-            args["icl_seed"],
-            now_id,
-        )
-        icl_latent_path = resolve_icl_latent_path(
-            icl_video_path, args["icl_latent_root"]
-        )
-        print(
-            f"[ICL] task={task_name} episode={now_id} "
-            f"video={icl_video_path} latent={icl_latent_path or 'MP4_FALLBACK'}",
-            flush=True,
-        )
-        ret = model.infer(
-            dict(
-                reset=True,
-                prompt=prompt,
-                save_visualization=save_visualization,
-                use_icl=True,
-                icl_video_path=icl_video_path,
-                icl_latent_path=icl_latent_path,
-                video_guidance_scale=video_guidance_scale,
-                icl_guidance_scale=icl_guidance_scale,
-            )
-        )
+        demo = None
+        icl_fields = {}
+        if args['use_icl']:
+            if args['icl_source'] == 'robot':
+                demo = select_robot_demo(args['robot_demo_pool'], task_name,
+                                         args['icl_seed'], now_id, now_seed)
+                icl_fields = {key: demo[key] for key in ('icl_latent_path', 'icl_text_emb_path')}
+            else:
+                video = select_icl_video(args['icl_video_mapping'], task_name, args['icl_seed'], now_id)
+                icl_fields = {'icl_video_path': video,
+                              'icl_latent_path': resolve_icl_latent_path(video, args['icl_latent_root'])}
+                demo = {'icl_video_path': video}
+        print(f"[ICL] enabled={args['use_icl']} source={args['icl_source']} "
+              f"task={task_name} episode={now_id} demo={demo}", flush=True)
+        ret = model.infer(dict(
+            reset=True, prompt=prompt, save_visualization=save_visualization,
+            use_icl=args['use_icl'], video_guidance_scale=video_guidance_scale,
+            icl_guidance_scale=icl_guidance_scale, **icl_fields,
+        ))
         
         first = True
         full_obs_list = []
@@ -731,6 +741,13 @@ def eval_policy(task_name,
         else:
             print("\033[91mFail!\033[0m")
 
+        selection_dir = Path(args['save_root']) / f'stseed-{st_seed}' / 'metrics' / task_name
+        selection_dir.mkdir(parents=True, exist_ok=True)
+        with (selection_dir / 'episodes.jsonl').open('a') as handle:
+            handle.write(json.dumps({'episode_index': now_id, 'rollout_seed': now_seed,
+                                    'prompt': prompt, 'success': bool(succ),
+                                    'use_icl': args['use_icl'], 'icl_source': args['icl_source'],
+                                    'icl_seed': args['icl_seed'], 'demonstration': demo}) + '\n')
         now_id += 1
         TASK_ENV.close_env(clear_cache=((succ_seed + 1) % clear_cache_freq == 0))
 
@@ -743,6 +760,8 @@ def eval_policy(task_name,
         save_dir.mkdir(parents=True, exist_ok=True)
         out_json_file = save_dir / 'res.json'
         write_json({
+          "use_icl": args['use_icl'],
+          "icl_source": args['icl_source'],
           "succ_num": float(TASK_ENV.suc),
           "total_num": float(TASK_ENV.test_num),
           "succ_rate": float(TASK_ENV.suc / TASK_ENV.test_num),
@@ -762,8 +781,11 @@ def parse_args_and_config():
     parser.add_argument("--config", type=str, required=True)
     parser.add_argument("--overrides", nargs=argparse.REMAINDER)
     parser.add_argument("--port", type=int, default=8000, help='remote policy socket port.')
+    parser.add_argument('--host', default='127.0.0.1', help='Inference server address.')
+    parser.add_argument('--demo-files-on-server', action='store_true',
+                        help='Demo latent/text paths refer to server storage; skip client-side existence checks.')
     parser.add_argument("--save_root", type=str, default="results/default_vis_path")
-    parser.add_argument("--video_guidance_scale", type=float, default=-1.0)
+    parser.add_argument("--video_guidance_scale", type=float, default=1.0)
     parser.add_argument("--action_guidance_scale", type=float, default=1.0)
     parser.add_argument("--icl_guidance_scale", type=float, default=5.0)
     parser.add_argument(
@@ -771,7 +793,12 @@ def parse_args_and_config():
         type=str,
         default="evaluation/robotwin/robotwin_icl_human_videos.py",
     )
-    parser.add_argument("--icl_latent_root", type=str, required=True)
+    parser.add_argument('--use-icl', action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument('--icl_source', choices=['robot', 'human'], default='robot')
+    parser.add_argument('--icl_robot_manifest', default=str(DEFAULT_MANIFEST))
+    parser.add_argument('--icl_text_root', default=str(DEFAULT_TEXT_ROOT))
+    parser.add_argument('--icl_repair_plan', default=str(DEFAULT_REPAIR_PLAN))
+    parser.add_argument("--icl_latent_root", type=str, default='')
     parser.add_argument("--icl_seed", type=int, default=None)
     parser.add_argument("--start_seed", type=int, default=None)
     parser.add_argument("--episode_offset", type=int, default=0)

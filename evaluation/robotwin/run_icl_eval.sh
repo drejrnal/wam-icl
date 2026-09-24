@@ -3,10 +3,10 @@ set -euo pipefail
 
 ZERO_WAM_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)
 : "${ROBOTWIN_ROOT:?Set ROBOTWIN_ROOT to the Robotwin checkout}"
-: "${MODEL_PATH:?Set MODEL_PATH to the released zero-wam-posttrain-robotwin model root}"
+: "${MODEL_PATH:?Set MODEL_PATH to the model root containing VAE and tokenizer (optionally set TRANSFORMER_PATH to trained weights)}"
 
 START_PORT=${START_PORT:-29556}
-TARGET_TEXT_CFG=${TARGET_TEXT_CFG:--1}
+TARGET_TEXT_CFG=${TARGET_TEXT_CFG:-1}
 ICL_CFG=${ICL_CFG:-5}
 SEED=${SEED:-0}
 TEST_NUM=${TEST_NUM:-100}
