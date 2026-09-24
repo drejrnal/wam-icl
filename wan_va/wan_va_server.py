@@ -452,9 +452,13 @@ class VA_Server:
                 import imageio.v2 as imageio
 
                 reader = imageio.get_reader(video_path)
-                src_fps = float(reader.get_meta_data().get("fps", 0) or 0)
-                frames = np.stack(list(reader), axis=0)
-                reader.close()
+                try:
+                    src_fps = float(reader.get_meta_data().get("fps", 0) or 0)
+                    # FFmpeg readers may advertise an infinite frame count.
+                    # list(reader) uses that length hint and can raise MemoryError.
+                    frames = np.stack([frame for frame in reader], axis=0)
+                finally:
+                    reader.close()
                 indices = self._sample_icl_frame_indices(
                     len(frames), src_fps, target_fps
                 )
@@ -517,8 +521,10 @@ class VA_Server:
             device=next(self.vae.parameters()).device, dtype=self.dtype
         )
         video = video / 255.0 * 2.0 - 1.0
-        enc_out = self.streaming_vae.encode_chunk(video)
-        mu, _ = torch.chunk(enc_out, 2, dim=1)
+        # A standalone clip must initialize the causal VAE with its first frame,
+        # then encode four-frame groups. The public entry point implements that
+        # schedule; a single streaming call fails for the residual Wan 2.2 VAE.
+        mu = self.vae.encode(video).latent_dist.mode()
         mean = torch.tensor(self.vae.config.latents_mean, device=mu.device)
         std = torch.tensor(self.vae.config.latents_std, device=mu.device)
         latent = self.normalize_latents(mu, mean, 1.0 / std).cpu()
