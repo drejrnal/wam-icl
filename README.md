@@ -1,344 +1,205 @@
-<h1 align="center">Zero-WAM:<br>In-Context World-Action Modeling from Human Videos for Open-Ended Task Generalization</h1>
+# WAM-ICL：基于机器人视频示范的任务条件化控制
 
-<p align="center">
-  <strong>
-    <a href="https://jiaming-zhou.github.io/">Jiaming Zhou</a> &nbsp;
-    <a href="https://zqh0253.github.io/">Qihang Zhang</a><sup>*</sup> &nbsp;
-    <a href="https://gangweix.github.io/">Gangwei Xu</a> &nbsp;
-    <a href="https://alfayoung.github.io/">Cunxin Fan</a> &nbsp;
-    <a href="https://github.com/robbyant-research/Zero-WAM">Yujie Zhao</a> &nbsp;
-    <a href="https://github.com/robbyant-research/Zero-WAM">Ruilin Wang</a> &nbsp;
-    <a href="https://ymluo1214.github.io/">Yiming Luo</a> &nbsp;
-    <a href="https://yangs03.github.io/">Shuai Yang</a> &nbsp;
-    <a href="https://scholar.google.com/citations?user=Hnh87z4AAAAJ&hl=en">Xing Zhu</a> &nbsp;
-    <a href="https://shenyujun.github.io/">Yujun Shen</a> &nbsp;
-    <a href="https://junweiliang.me">Junwei Liang</a><sup>&dagger;</sup> &nbsp;
-    <a href="https://justimyhxu.github.io/">Yinghao Xu</a><sup>&dagger;</sup>
-  </strong>
-  <br>
-  Robbyant &nbsp;&middot;&nbsp; HKUST (GZ) &nbsp;&middot;&nbsp; HKUST
-  <br>
-  <sup>*</sup>Project Lead &nbsp;&nbsp; <sup>&dagger;</sup>Corresponding Authors
-</p>
+**本工作是在 [Zero-WAM](https://github.com/robbyant-research/Zero-WAM) 的网络架构与开源实现基础上进行修改和适配的项目。** 我们保留其视频—动作建模、因果注意力和多块预测（MCP）设计，将本轮后训练的上下文示范改为同任务下另一回合的**机器人视频**，并在 RoboTwin 上构建 ICL 与无 ICL 的对照实验。
 
-<p align="center">
-  <a href="https://robbyant-research.github.io/Zero-WAM/"><img src="https://img.shields.io/badge/Project-Page-blue" alt="Project page"></a>
-  <a href="https://arxiv.org/pdf/2608.26103"><img src="https://img.shields.io/badge/Paper-arXiv-b31b1b" alt="Paper"></a>
-  <a href="https://github.com/robbyant-research/Zero-WAM"><img src="https://img.shields.io/badge/Code-available-brightgreen" alt="Code"></a>
-  <a href="https://huggingface.co/robbyant-research/zero-wam-pretrain"><img src="https://img.shields.io/badge/%F0%9F%A4%97%20Model-pretrain-yellow" alt="Pretrained model"></a>
-  <a href="https://huggingface.co/robbyant-research/zero-wam-posttrain-robotwin"><img src="https://img.shields.io/badge/%F0%9F%A4%97%20Model-robotwin-yellow" alt="Robotwin model"></a>
-  <a href="https://huggingface.co/datasets/robbyant-research/HumanGen"><img src="https://img.shields.io/badge/%F0%9F%A4%97%20Data-HumanGen-yellow" alt="HumanGen dataset"></a>
-  <a href="LICENSE.txt"><img src="https://img.shields.io/badge/License-Apache_2.0-blue" alt="License"></a>
-</p>
+[Zero-WAM 项目主页](https://robbyant-research.github.io/Zero-WAM/) · [原论文](https://arxiv.org/abs/2608.26103)· [环境安装](INSTALL.md)
 
-<p align="center">
-  <a href="https://robbyant-research.github.io/Zero-WAM/">
-    <img src="assets/figures/framework-v1.0.webp" alt="Zero-WAM framework overview" width="95%">
-  </a>
-</p>
+## 1. 研究问题与项目定位
 
-## Overview
+给机器人看一段完整的操作示范，它能否结合当前场景，理解任务过程并生成合适的动作？
 
-Zero-WAM targets zero-shot cross-task robotic manipulation, where a policy must execute tasks that were never practiced during training using only deployment-time context. It brings in-context learning to robotics by treating human demonstration videos as visual task specifications, enabling a causal video-action policy to predict future robot observations and executable actions from either language instructions or human video prompts.
+当前观测说明环境处于什么状态，语言指令说明要完成什么任务，示范视频进一步展示操作顺序、物体关系和运动过程。例如，“把瓶子竖直拿起”对应的示范可以展示接近、抓握和抬起的过程；执行时，模型需要将这些信息应用于新的场景，而不是复现示范中的绝对轨迹。
 
-## Highlights
+本项目沿用 Zero-WAM 的信息通路：
 
-- We formulate zero-shot robotic task generalization as in-context world-action modeling, where one causal policy supports both language and human videos as task instructions.
-- We introduce a scalable HumanGen pipeline that converts task-sampled robot trajectories into semantically matched human video instructions, yielding 74.2K human-robot ICL pairs over 8.6K tasks.
-- We propose Zero-WAM with an in-context future chunk prediction objective to reduce shortcut learning and strengthen the use of human video prompts.
-- We demonstrate zero-shot cross-task generalization in RoboTwin 2.0 and real-world unseen task configurations without collecting corresponding robot data or updating model parameters.
+**机器人示范 → 目标视频表征 → 机器人动作。**
 
-## Data Overview
+视频在 VAE 潜空间中参与预测，不需要先解码为 RGB 再交给另一个控制器。推理时，模型先生成未来视频块，再利用其表征生成对应动作；整个回合内无需更新模型参数。
 
-Zero-WAM builds its training data around task diversity rather than raw trajectory count. Task-diverse VA re-samples five public robotic video-action datasets at the task level, yielding more than 6K manipulation tasks and about 400K robot trajectories per training epoch. HumanGen complements this robot-domain corpus with 74.2K human-robot ICL pairs over 8.6K tasks, spanning external, in-house, simulation, and real-world sources.
+| 继承自 Zero-WAM | 本项目的适配与实验工作 |
+|---|---|
+| 视频与动作的联合 Transformer、各模态投影和输出头 | 使用机器人—机器人同任务配对，构造 robot-video demonstration 条件 |
+| 原生 ICL 注意力、位置编码和示范缓存机制 | 准备示范潜变量、三视角查询潜变量和真实指令特征 |
+| Flow matching 与 MCP 辅助目标 | 固定任务/回合划分，修复视频有效区间并保持动作对齐 |
+| 视频先于动作的推理依赖 | 配套 ICL / 无 ICL 后训练、验证和闭环评测入口 |
 
-<p align="center">
-  <img src="assets/figures/data_overview.png" alt="Zero-WAM data overview" width="95%">
-</p>
+这里使用的是**原有 ICL 网络的机器人示范适配**，不将原有主干、注意力规则或 MCP 作为本项目新提出的结构。代码中保留的 `human_latent_path` 等历史字段，在机器人示范配置下指向 robot-demo 数据。
 
-## Data Pipeline
+## 2. 网络结构与信息流
 
-The in-context human video generation pipeline starts from task-sampled robot trajectories that retain executable actions. A VLM parses task semantics and object-state changes, an image editor converts the first robot frame into a human observation, and a video generation model synthesizes the corresponding human manipulation video. Each generated video is filtered for semantic preservation and physical plausibility before being paired back with the original robot trajectory as an ICL sample.
+### 输入与编码
 
-<p align="center">
-  <img src="assets/figures/data_pipeline.png" alt="Zero-WAM data pipeline" width="95%">
-</p>
+Query 是需要预测的目标轨迹，demonstration 是同任务下另一条参考轨迹。记两者的潜帧数为 `Fq`、`Fd`，每个训练进程的微批量为 `B=1`。
 
-## RoboTwin 2.0 Zero-Shot Evaluation
+| 输入或模块 | 当前配置 |
+|---|---|
+| Query 视频 | 头部、左腕、右腕三个视角，各自缩放至 `224×288`；VAE 编码后沿宽度拼接为 `[B,48,Fq,14,54]` |
+| Demonstration | 完整头部视频，缩放至 `320×480`；潜变量为 `[B,48,Fd,20,30]`，允许与 query 不等长 |
+| 视频 token | Patch 为 `(1,2,2)`，线性投影 `192→3072`；query 每潜帧 189 个 token，示范每潜帧 150 个 token |
+| 动作 token | 双臂末端位置、四元数与夹爪量共 16 个有效通道，映射到 30 通道；输入 `[B,30,Fq,16,1]`，投影 `30→3072` |
+| 文本 | Query 与示范指令分别经 UMT5 编码为 `[B,512,4096]`，在模型内投影至 3072 维 |
+| Transformer | 30 层，隐藏维 3072；24 个注意力头，每头 128 维 |
+| FFN / 输出头 | 视频与动作各自使用 `3072→14336→3072` 的 FFN；视频输出 192 维后反 patch 化，动作输出 30 维 |
 
-Zero-WAM achieves 46.95% average zero-shot success on seven unseen RoboTwin 2.0 tasks, outperforming LingBot-VA by 29.50 percentage points.
+每层依次执行带时间步调制的归一化、联合自注意力、文本交叉注意力和模态独立的 FFN，并保留残差连接。RoPE 编码时空位置；示范空间高度坐标偏移 24，用于区分示范与目标视频。
 
-| Task | WAN-Action | LingBot-VA | **Zero-WAM** |
-| --- | ---: | ---: | ---: |
-| Place object on scale | 3.00 &plusmn; 2.16 | 6.17 &plusmn; 4.87 | **24.67 &plusmn; 2.05** |
-| Stamp seal | 7.33 &plusmn; 1.25 | 3.67 &plusmn; 2.49 | **47.00 &plusmn; 4.55** |
-| Open microwave | 2.26 &plusmn; 1.60 | 29.33 &plusmn; 10.66 | **59.00 &plusmn; 2.83** |
-| Move stapler to pad | 10.67 &plusmn; 1.70 | 23.33 &plusmn; 8.22 | **69.14 &plusmn; 2.93** |
-| Place bread in basket | 15.26 &plusmn; 2.55 | 17.33 &plusmn; 6.18 | **35.00 &plusmn; 3.74** |
-| Place empty cup | 38.33 &plusmn; 2.05 | 42.33 &plusmn; 7.85 | **84.87 &plusmn; 0.18** |
-| Stack blocks three | 0.00 &plusmn; 0.00 | 0.00 &plusmn; 0.00 | **9.00 &plusmn; 2.16** |
-| **Average** | **10.98 &plusmn; 1.07** | **17.45 &plusmn; 1.40** | **46.95 &plusmn; 0.72** |
+**VAE 与 UMT5 冻结；整个有效 Transformer 计算路径参与后训练，包括视频分支、动作分支、文本/时间投影、输出头和 MCP。** 当前实现没有单独的本体感知状态 token：机器人状态用于构造相对末端动作，以及执行时还原绝对目标。活动推理路径中的动作历史使用模型预测动作。
 
-## Environment
+实现见 [ICL 模型](wan_va/modules/icl_model.py)、[RoboTwin 输入配置](wan_va/configs/va_robotwin_cfg.py)和[动作预处理](wan_va/dataset/robotwin_action.py)。
 
-Use Python 3.10 with a CUDA-enabled PyTorch environment, then install the project dependencies:
+### 五类 token 的注意力关系
 
-```bash
-python -m pip install -r requirements.txt --no-build-isolation
-```
+训练将加噪视频、条件视频、示范、加噪动作和条件动作拼成一个序列，通过掩码限定可见范围。
 
-Robotwin evaluation also requires a working Robotwin 2.0 installation. Follow the official Robotwin installation guide:
+对第 `k` 个块，视频事件编号为 `2k`，动作事件编号为 `2k+1`。下表中的箭头表示“查询读取键”，普通目标流还受事件窗口约束。
 
-https://robotwin-platform.github.io/doc/usage/robotwin-install.html
+| 注意力通路 | 允许范围 |
+|---|---|
+| 条件流 → 条件流 | 当前及更早事件 |
+| 加噪流 → 条件流 | 严格更早事件 |
+| 加噪流 → 加噪流 | 同一事件 |
+| 条件流 → 加噪流 | 禁止 |
+| 目标视频 → 示范 | 整条示范，不受普通历史窗口限制 |
+| 示范 → 示范 | 双向可见 |
+| 目标动作 → 示范；示范 → 目标 | 禁止 |
 
-See [INSTALL.md](INSTALL.md) for the exact tested environment (Python 3.10, PyTorch 2.9.0, CUDA 12.6), the tested Robotwin revision, and **the two unseen-task success-condition updates**. Run all commands below from the repository root.
+因此，同块的加噪动作可以读取**条件视频**，不能读取该块加噪视频；加噪视频也不能读取同块动作。示范先影响视频表征，再间接影响动作。文本交叉注意力同样隔离两类指令：目标视频/动作读取 query 指令，示范读取自身指令。
 
-```bash
-export PROJECT_ROOT=/path/to/Zero-WAM
-cd "${PROJECT_ROOT}"
-```
+训练中的“视频先、动作后”指信息依赖：视频和动作速度可以在一次联合前向中预测。推理则通过先生成视频、再生成动作及 KV 缓存实现这一依赖。
 
-## HumanGen Data
+### Flow matching 与 MCP
 
-This repository releases two HumanGen subsets used by Zero-WAM: **Simulation ICL (RoboTwin)** and **Pre-training ICL (External)**. Install the Hugging Face CLI first:
+对真实视频潜变量或动作 `x`，采样高斯噪声 `ε`，构造：
 
-```bash
-python -m pip install "huggingface_hub[cli]"
-```
+$$
+x_\sigma=(1-\sigma)x+\sigma\epsilon,\qquad v^*=\epsilon-x.
+$$
 
-### Simulation ICL (RoboTwin)
+网络预测流速度，推理从噪声逐步积分得到视频潜变量和动作。视频、动作、MCP 的调度偏移分别为 5、1、10。条件视频有 50% 概率接受额外噪声扰动，因此“条件”描述的是其角色，并不表示它始终干净；条件动作不施加该扰动，示范始终以时间步 0 输入。
 
-Simulation ICL (RoboTwin) contains ~2,500 human-robot ICL pairs across 50 RoboTwin 2.0 tasks, with 43 tasks used for training and seven unseen tasks used for evaluation. We release the robot videos, robot actions, human-video latents, robot-video latents, and pairing manifest needed for RoboTwin post-training and evaluation.
+主损失由视频速度损失、有效动作通道的速度损失，以及四项 MCP 损失组成：
 
-If you only need Robotwin ICL data for post-training or evaluation, download the minimal subset:
+$$
+\mathcal{L}=\mathcal{L}_{video}+\mathcal{L}_{action}
++0.5\mathcal{L}_{MCP1}+0.25\mathcal{L}_{MCP2}
++0.15\mathcal{L}_{MCP3}+0.1\mathcal{L}_{MCP4}.
+$$
 
-```bash
-hf download Robbyant-Research/HumanGen \
-  --repo-type dataset \
-  --local-dir "${PROJECT_ROOT}/data/HumanGen" \
-  --include "icl_configs/*" \
-  --include "robotwin_data/**" \
-  --include "human_latents/robotwin/**"
-```
+MCP 汇集主干第 `[3,11,19,29]` 层的特征（从 0 编号），预测偏移 `[1,3,5,7]` 个块的未来视频。它用于训练时约束长期过程表征，不是额外的控制输出，普通推理不执行该辅助路径。其实际收益仍需消融验证。
 
-The released Robotwin data follows this layout:
+## 3. 机器人示范的数据流程
 
-```text
-data/HumanGen/
-├── robotwin_data/<task>/{data,meta,videos,latents}
-├── human_latents/robotwin/run_*/samples/*/*.pth
-└── icl_configs/ICL_config_robotwin.json
-```
+### 离线准备与训练加载
 
-### ICL Pre-training Data
+每条 query 配对**同任务、不同回合**的一条训练示范。配对按固定种子和稳定哈希预先生成，写入清单，训练过程中不按轮次重新抽取。验证 query 也只使用训练部分的示范。
 
-ICL Pre-training Data provides the public-dataset ICL data used during pre-training. It is built from five robotic video-action datasets: AgiBot, InternData-A1, Open X-Embodiment (Bridge), RoboCOIN, and RoboMIND. We release the paired robot videos, robot actions, robot-video latents, and precomputed human-video latents used for co-training.
+1. **编码视频。** Query 三视角按源视频 50 FPS 每四帧采样，即 12.5 FPS；示范头部视频按约 12 FPS 采样。VAE 保留首帧并将后续每四帧压缩为一个潜帧，query 与示范无需等长或逐帧对应。
+2. **对齐动作。** 保留 query 的原始帧号和时间偏移，每个后续潜帧对齐 16 个动作步。以查询区间首个状态构造相对末端目标，映射到 30 通道并归一化，初始动作历史补零。
+3. **处理损坏数据。** 八条源视频损坏回合不进入示范池；三视角共有的有效区间仍可作为 query，保留原动作偏移，不补造缺失画面。
+4. **缓存真实指令。** 分别编码 query 和示范的原生指令，写入 `target_text_emb_path`、`demo_text_emb_path`，并记录 `demo_latent_path`。训练应使用最终配对清单，避免读取早期潜变量文件中的空文本回退特征。
+5. **构造模型输入。** ICL 组读取 query 与示范，训练时以 10% 概率一起丢弃示范视频和示范指令；无 ICL 组保持相同 query 清单，但跳过两类示范文件的加载。
 
-The five ICL pre-training sources use the following HumanGen dataset keys and paths:
+例如，`adjust_bottle` 的 query 回合 0 配对示范回合 33。前者得到 `[48,9,14,54]`，后者得到 `[48,10,20,30]`。两条指令措辞不同，参考的是同一任务的另一次执行，而不是目标轨迹的复制。
 
-| `DATASETS` key | Robot data and latents | Human latents | Human data | Pairing manifest |
-| --- | --- | --- | --- | --- |
-| `agibot` | `agibot_data/` | `human_latents/agibot/` | `human_data/agibot/` | `icl_configs/ICL_config_agibot.json` |
-| `robocoin` | `robocoin_data/` | `human_latents/robocoin/` | `human_data/robocoin/` | `icl_configs/ICL_config_robocoin.json` |
-| `robomind` | `robomind_data/` | `human_latents/robomind/` | `human_data/robomind/` | `icl_configs/ICL_config_robomind.json` |
-| `interna1` | `interna1_data/` | `human_latents/interna1/` | `human_data/interna1/` | `icl_configs/ICL_config_interna1.json` |
-| `oxe` | `oxe_data/` | `human_latents/oxe/` | `human_data/oxe/` | `icl_configs/ICL_config_oxe.json` |
+### 推理：一条示范贯穿一个回合
 
-To use the released Pre-training ICL data ("External" subset) for co-training, download the Robotwin subset plus the five public-dataset robot datasets and the archived human latents:
+客户端在回合重置时，根据任务、ICL 种子、回合编号和仿真种子确定示范，并发送潜变量与指令特征的路径。服务器优先加载缓存潜变量；没有缓存但提供原视频时，才现场编码。示范以干净条件写入持久 KV 缓存，后续控制块持续复用。
 
-```bash
-hf download Robbyant-Research/HumanGen \
-  --repo-type dataset \
-  --local-dir "${PROJECT_ROOT}/data/HumanGen" \
-  --include "icl_configs/*" \
-  --include "robotwin_data/**" \
-  --include "human_latents/**" \
-  --include "agibot_data/**" \
-  --include "robocoin_data/**" \
-  --include "robomind_data/**" \
-  --include "interna1_data/**" \
-  --include "oxe_data/**"
-```
+每个块的执行顺序是：
 
-The public-dataset robot data and non-Robotwin human latents are stored as `tar.zst` shards to avoid transferring hundreds of thousands of small files.
+1. 结合观测、历史、query 指令及示范，生成未来视频潜变量。
+2. 利用视频表征生成相对动作，转换为绝对末端目标并执行。
+3. 用新的真实观测替换预测视频缓存，写入预测动作历史，保留示范缓存。
 
-Install `zstd` with apt:
+默认每块两个潜帧，视频和动作各去噪 50 步；视频另有一次零时间步前向用于写入缓存。首块跳过初始观测对应的动作槽，执行 16 个动作，此后每块执行 32 个。当前服务只返回动作，预测视频保留在内部潜空间，回放中的空白 imagined-video 区域不代表解码后的预测结果。
 
-```bash
-sudo apt-get update && sudo apt-get install -y zstd
-```
+## 4. RoboTwin 对照实验
 
-Or install it with conda:
+### 数据划分
 
-```bash
-conda install -c conda-forge zstd
-```
+| 数据部分 | 任务数 | 回合数 | 用途 |
+|---|---:|---:|---|
+| 训练 query | 43 | 1,935（每任务 45） | 参数更新；训练和验证示范的来源 |
+| 同任务验证 query | 43 | 215（每任务 5） | 对未参与训练的同任务轨迹进行去噪诊断 |
+| 后训练保留任务 | 7 | 350（每任务 50） | 不进入本轮训练/验证，提供测试时的示范 |
 
-Extract all released `tar.zst` shards from the HumanGen root:
+七个保留任务为 `place_object_scale`、`stamp_seal`、`open_microwave`、`move_stapler_pad`、`place_bread_basket`、`place_empty_cup` 和 `stack_blocks_three`。
+
+350 条离线轨迹用于构建示范池，闭环评测使用另外生成的仿真回合。排除损坏源视频后，`stack_blocks_three` 的基础示范池为 48 条，其余任务各 50 条；每次测试还会继续排除同编号数据集回合和已知采集种子相同的轨迹。现有数据未记录采集种子，因此不能保证示范与测试初始场景完全不同。
+
+“未见任务”仅指未进入**本轮后训练**。原始预训练数据范围和沿用的动作归一化统计，不能据此认定完全没有接触过这些任务。
+
+### ICL 与无 ICL 的比较设置
+
+| 比较项 | ICL 组 | 无 ICL 组 |
+|---|---|---|
+| 主干、初始权重、MCP | 相同 | 相同 |
+| Query 视频、动作、指令与划分 | 相同 | 相同 |
+| 训练示范 | 视频及其指令，10% 概率共同丢弃 | 不读取视频及其指令 |
+| 验证与闭环测试 | 启用示范 | 禁用示范 |
+
+共同设置为 AdamW、学习率 `1e-5`、`β=(0.9,0.95)`、权重衰减 `0.01`、预热 200 步和梯度范数裁剪 1.0。采用 BF16 与 FSDP，每进程微批量 1、梯度累积 4；训练种子为 42，query 文本 dropout 为 40%。训练块长在 1–4 中采样，事件窗口在 4–64 中采样，每 500 步验证、每 1,000 步保存。
+
+验证覆盖全部 215 条 query，排除分布式补齐样本，固定块长 2、窗口 64 和每样本噪声种子，关闭文本及示范的随机 dropout；无 ICL 组仍不提供示范。具体参数见[机器人示范训练配置](wan_va/configs/va_robotwin_robot_demo_train_cfg.py)和[联合训练设置](wan_va/configs/zerowam_train_config.py)。
+
+### 已记录的阶段结果
+
+以下数据来自 **2026 年 9 月 23 日的实验快照**，不是实时训练状态。匹配的两组实验均使用 32 个训练进程，有效批量为 `32×1×4=128`，具有第 1,000 步完整检查点，以及第 500、1,000、1,500 步验证记录。
+
+| 第 1,500 步，215 条验证 query | ICL | 无 ICL |
+|---|---:|---:|
+| 视频速度损失 | 0.195461 | 0.195065 |
+| 动作速度损失 | 0.002416 | 0.002444 |
+
+ICL 的动作损失略低、视频损失略高。这些是单个训练种子下的 teacher-forcing 诊断，不能直接推导机器人成功率；步数也包含跳过的异常梯度更新。
+
+最终应使用分别训练的两组模型、相同步号检查点、相同实际仿真种子和指令，每任务评测 100 个通过专家可行性筛选的回合，报告逐任务成功率与宏平均。该快照尚未建立完整、匹配的七任务闭环结果，不能认定 ICL 已优于无 ICL。
+
+主对照同时改变了**示范视频与示范指令**；默认 ICL guidance 为 5，还包含引导强度的影响。后续可补充 guidance 为 1、去除示范指令以及错配示范的消融，以区分视觉内容、文本条件和推理引导的贡献。
+
+## 5. 运行入口
+
+### 环境与路径
+
+模型侧依赖和 RoboTwin 仿真环境见 [INSTALL.md](INSTALL.md)。模型服务与仿真客户端可以使用不同 Python 环境，客户端通过 `SERVER_HOST` 和 `PORT` 连接服务器。
+
+数据准备与训练启动脚本针对当前部署环境编写，包含固定的仓库、数据和模型绝对路径。迁移到新机器时，应先检查 `script/run_robotwin_*.sh` 和 `wan_va/configs/va_robotwin_robot_demo_train_cfg.py` 中的路径；下列训练示例也不等同于上文 32 进程的历史实验。
+
+### 准备数据与训练
+
+在已配置的环境中，从仓库根目录执行：
 
 ```bash
-cd "${PROJECT_ROOT}/data/HumanGen"
-for dir in human_latents agibot_data robocoin_data robomind_data interna1_data oxe_data; do for f in "$dir"/part-*.tar.zst; do test -e "$f" && tar -I zstd -xf "$f" -C .; done; done
+# 依次完成示范编码、目标三视角编码、文本特征与配对清单生成。
+bash script/run_robotwin_prepare.sh
+
+# 两组分别训练；此处是单机双进程示例，有效批量为 8。
+NPROC_PER_NODE=2 bash script/run_robotwin_train.sh icl --local --disable-wandb
+NPROC_PER_NODE=2 bash script/run_robotwin_train.sh no_icl --local --disable-wandb
 ```
 
-After extraction, `human_latents/` contains `robotwin/` as regular files and the five public-dataset latent folders from the shards. Each `*_data/` directory contains the corresponding extracted robot data and robot-video latents.
+两条训练命令按顺序分别运行。示例显式关闭 W&B；如需在线日志，配置自己的 W&B 认证后去掉 `--disable-wandb`。可追加 `--num-steps 8000` 修改预算，或先加 `--dry-run` 查看启动参数。
 
-Robot-video latents are stored with each LeRobot task under `latents/`. Human-video latents use the matching `human_latents/<dataset>/` hierarchy.
+### 闭环评测
 
-The generated human videos are optional for training. Download `human_data/` if you want the original HumanGen videos:
+先在模型环境启动服务，模型根目录提供 VAE、分词器和文本编码器，`TRANSFORMER_PATH` 指向已导出的训练权重：
 
 ```bash
-hf download Robbyant-Research/HumanGen \
-  --repo-type dataset \
-  --local-dir "${PROJECT_ROOT}/data/HumanGen" \
-  --include "human_data/**"
+export MODEL_PATH=/path/to/zero-wam
+export TRANSFORMER_PATH=/path/to/checkpoint_step_1000/transformer
+CUDA_VISIBLE_DEVICES=0 PORT=29056 bash evaluation/robotwin/launch_server.sh
 ```
 
-## Model Checkpoints
-
-Two Zero-WAM checkpoints are released on the Hugging Face Hub:
-
-| Model | Description | Arch | Parameters | Size |
-| --- | --- | --- | ---: | ---: |
-| [`zero-wam-pretrain`](https://huggingface.co/robbyant-research/zero-wam-pretrain) | Pre-trained Zero-WAM | MoT | 10.8B | ~35 GB |
-| [`zero-wam-posttrain-robotwin`](https://huggingface.co/robbyant-research/zero-wam-posttrain-robotwin) | Robotwin post-trained Zero-WAM | MoT | 10.8B | ~35 GB |
-
-Download the released Zero-WAM checkpoints as needed:
+然后在仿真环境中启动客户端。准备文件不在默认目录时，还需设置 `ICL_ROBOT_MANIFEST`、`ICL_TEXT_ROOT` 和 `ICL_REPAIR_PLAN`：
 
 ```bash
-hf download robbyant-research/zero-wam-pretrain \
-  --local-dir "${PROJECT_ROOT}/checkpoints/zero-wam-pretrain"
-hf download robbyant-research/zero-wam-posttrain-robotwin \
-  --local-dir "${PROJECT_ROOT}/checkpoints/zero-wam-posttrain-robotwin"
+export ROBOTWIN_ROOT=/path/to/RoboTwin
+export SERVER_HOST=127.0.0.1
+CUDA_VISIBLE_DEVICES=1 USE_ICL=1 ICL_SOURCE=robot \
+  TARGET_TEXT_CFG=1 ICL_CFG=5 ICL_SEED=42 SEED=0 TEST_NUM=100 PORT=29056 \
+  bash evaluation/robotwin/launch_client.sh ./results/robot_icl open_microwave
 ```
 
-## Robotwin Inference
+评测无 ICL 对照时，先将服务器切换到**无 ICL 训练得到的检查点**，再用 `USE_ICL=0` 和独立结果目录运行相同任务与种子。若客户端无法访问服务器上的示范文件，可设置 `DEMO_FILES_ON_SERVER=1`。逐回合记录与汇总结果分别写入 `episodes.jsonl` 和 `res.json`。
 
-Configure the model and simulator paths:
-
-```bash
-export MODEL_PATH="${PROJECT_ROOT}/checkpoints/zero-wam-posttrain-robotwin"
-export ROBOTWIN_ROOT=/path/to/Robotwin
-```
-
-### Single Task
-
-Start the inference server on one GPU:
-
-```bash
-CUDA_VISIBLE_DEVICES=0 \
-bash evaluation/robotwin/launch_server.sh
-```
-
-In another terminal, evaluate one unseen task for 100 trials:
-
-```bash
-ICL_CFG=5 \
-TARGET_TEXT_CFG=-1 \
-SEED=0 \
-bash evaluation/robotwin/launch_client.sh \
-  /path/to/eval_results \
-  place_object_scale
-```
-
-`ICL_CFG=5` applies classifier-free guidance between the ICL-conditioned and
-non-ICL robot-video branches. `TARGET_TEXT_CFG=-1` disables target-text CFG and
-uses the empty-text embedding for the target robot stream. `SEED=0` fixes the
-Robotwin rollout seed. The ICL demonstration for each task is fixed by
-`evaluation/robotwin/robotwin_icl_human_videos.py`.
-
-### Eight-GPU Evaluation
-
-Run the full unseen-task evaluation:
-
-```bash
-ICL_CFG=5 \
-TARGET_TEXT_CFG=-1 \
-SEED=0 \
-TEST_NUM=100 \
-SAVE_ROOT=/path/to/eval_results \
-bash evaluation/robotwin/run_icl_eval.sh
-```
-
-The launcher evaluates seven unique tasks and repeats `place_empty_cup` to fill
-eight GPU slots:
-
-```text
-stack_blocks_three
-place_object_scale
-stamp_seal
-open_microwave
-move_stapler_pad
-place_bread_basket
-place_empty_cup
-place_empty_cup
-```
-
-The launcher starts eight independent one-GPU server/client pairs, waits until
-all servers are healthy, and stops them after evaluation. The repeated
-`place_empty_cup` run is saved under `place_empty_cup_repeat` so it cannot
-overwrite the primary result.
-
-Each task uses the fixed human demonstration in `evaluation/robotwin/robotwin_icl_human_videos.py`. Human-video paths are relative to `data/HumanGen`, and precomputed latents are used when available. Logs are written to `./logs`, generated videos to `./visualization`, and rollout results to the selected `SAVE_ROOT`.
-
-## Training
-
-Both training modes start from the released `zero-wam-pretrain` checkpoint. Configure the model and output paths:
-
-```bash
-export MODEL_PATH="${PROJECT_ROOT}/checkpoints/zero-wam-pretrain"
-export ZERO_WAM_SAVE_ROOT=/path/to/output
-```
-
-Human video ICL, bidirectional human-video attention, the action branch, and MCP are enabled by default. The released configuration uses `drop_icl=0.1`, `droptext_target=0.4`, four one-block MCP modules, loss weights `[0.5, 0.25, 0.15, 0.1]`, MCP SNR shift `10`, and future-chunk stride `2`.
-
-### Robotwin-only Post-training
-
-Start eight-GPU post-training using only Robotwin data:
-
-```bash
-NGPU=8 \
-DATASETS="robotwin:1.0" \
-bash script/train.sh --init-worker 1
-```
-
-`robotwin:1.0` is the default, so `DATASETS` may be omitted for this mode.
-The loader always excludes the seven unseen evaluation tasks and requires the
-remaining Robotwin training split to contain exactly 43 tasks. Training stops
-with an error if this isolation check fails.
-
-### RoboTwin + Pre-training ICL Co-training
-
-Start eight-GPU co-training with RoboTwin and all five Pre-training ICL (External) datasets:
-
-```bash
-NGPU=8 \
-DATASETS="robotwin:1.0,agibot:1.0,robocoin:1.0,robomind:1.0,interna1:1.0,oxe:1.0" \
-bash script/train.sh --init-worker 1
-```
-
-Each value in `DATASETS` is the relative probability of selecting that dataset for the next sample. The weights are normalized automatically; the equal weights above give each of the six sources probability `1/6`. Change the values to set another sampling mixture. After a source is selected, samples are drawn uniformly from that dataset.
-
-Checkpoints are written to `ZERO_WAM_SAVE_ROOT/checkpoints/checkpoint_step_N/transformer`. Run the repository tests with `python -m pytest -q`.
-
-> **Note:** The `zero-wam-posttrain-robotwin` checkpoint reported in the paper was post-trained on a mixture of Task-diverse VA data, the complete Pre-training ICL collection, and Robotwin ICL data using specified sampling ratios. The released training data contains only a subset of the Pre-training ICL collection and the Robotwin ICL data. Post-training with the released data will produce a model that differs from our released checkpoint.
-
-## Acknowledgments
-
-Zero-WAM is built on [Next Forcing](https://github.com/gangweix/next-forcing) and [LingBot-VA](https://github.com/Robbyant/lingbot-va). We thank the authors for releasing their work.
-
-## Citation
-
-If you find Zero-WAM useful, please cite:
-
-```bibtex
-@misc{zhou2026zerowam,
-  title = {Zero-WAM: In-Context World-Action Modeling from Human Videos for Open-Ended Task Generalization},
-  author = {Zhou, Jiaming and Zhang, Qihang and Xu, Gangwei and Fan, Cunxin and Zhao, Yujie and Wang, Ruilin and Luo, Yiming and Yang, Shuai and Zhu, Xing and Shen, Yujun and Liang, Junwei and Xu, Yinghao},
-  year = {2026},
-  eprint = {2608.26103},
-  archivePrefix = {arXiv},
-  primaryClass = {cs.RO},
-  url = {https://arxiv.org/abs/2608.26103}
-}
-```
+评测需固定仿真版本及成功判据。[安装文档](INSTALL.md#zero-wam-evaluation-protocol)记录了沿用 Zero-WAM 的 `move_stapler_pad`、`stamp_seal` 判据调整；两组应使用相同协议，并与未经调整的 RoboTwin 结果区分。
