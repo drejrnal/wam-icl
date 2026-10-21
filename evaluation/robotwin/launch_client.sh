@@ -12,6 +12,11 @@ task_name=${2:-stack_blocks_three}
 seed=${SEED:-0}
 PORT=${PORT:-29056}
 TEST_NUM=${TEST_NUM:-100}
+# Leave unset to use RoboTwin's task-specific action limit.
+rollout_args=()
+if [[ -n "${MAX_ROLLOUT_STEPS:-}" ]]; then
+  rollout_args+=(--max-rollout-steps "${MAX_ROLLOUT_STEPS}")
+fi
 ICL_LATENT_ROOT=${ICL_LATENT_ROOT:-${ZERO_WAM_ROOT}/data/HumanGen/human_latents/robotwin}
 
 if [[ "${save_root}" != /* ]]; then
@@ -52,6 +57,7 @@ python -m evaluation.robotwin.eval_policy_client_openpi \
     "${icl_args[@]}" \
     --icl_seed "${ICL_SEED:-${seed}}" \
     --test_num "${TEST_NUM}" \
+    "${rollout_args[@]}" \
     --overrides \
     --task_name "${task_name}" \
     --task_config demo_clean \

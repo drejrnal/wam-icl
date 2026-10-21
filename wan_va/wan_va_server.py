@@ -721,6 +721,7 @@ class VA_Server:
         return cfg_active
 
     def _prepare_icl_stream(self, data, timestep, mode, cache_type):
+        #grid_id是token的<frame, height, width>坐标
         grid_id = get_mesh_id(
             data.shape[-3],
             data.shape[-2]

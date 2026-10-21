@@ -404,6 +404,7 @@ def main(usr_args):
     args["icl_video_mapping"] = icl_video_mapping
     args["icl_latent_root"] = icl_latent_root
     args["episode_offset"] = episode_offset
+    args["max_rollout_steps"] = usr_args.get("max_rollout_steps")
 
     embodiment_type = args.get("embodiment")
     embodiment_config_path = os.path.join(CONFIGS_PATH, "_embodiment_config.yml")
@@ -593,6 +594,11 @@ def eval_policy(task_name,
         args["render_freq"] = render_freq
 
         TASK_ENV.setup_demo(now_ep_num=now_id, seed=now_seed, is_test=True, **args)
+        # Override only the policy rollout, after setup restores the task's limit.
+        # Keep the expert feasibility check above on its original task settings.
+        if args.get("max_rollout_steps") is not None:
+            TASK_ENV.step_lim = int(args["max_rollout_steps"])
+        rollout_step_limit = int(TASK_ENV.step_lim)
         episode_info_list = [episode_info["info"]]
         results = generate_episode_descriptions(args["task_name"], episode_info_list, test_num)
         instruction = np.random.choice(results[0][instruction_type])
@@ -746,6 +752,8 @@ def eval_policy(task_name,
         with (selection_dir / 'episodes.jsonl').open('a') as handle:
             handle.write(json.dumps({'episode_index': now_id, 'rollout_seed': now_seed,
                                     'prompt': prompt, 'success': bool(succ),
+                                    'max_rollout_steps': rollout_step_limit,
+                                    'action_steps': int(TASK_ENV.take_action_cnt),
                                     'use_icl': args['use_icl'], 'icl_source': args['icl_source'],
                                     'icl_seed': args['icl_seed'], 'demonstration': demo}) + '\n')
         now_id += 1
@@ -762,6 +770,7 @@ def eval_policy(task_name,
         write_json({
           "use_icl": args['use_icl'],
           "icl_source": args['icl_source'],
+          "max_rollout_steps": rollout_step_limit,
           "succ_num": float(TASK_ENV.suc),
           "total_num": float(TASK_ENV.test_num),
           "succ_rate": float(TASK_ENV.suc / TASK_ENV.test_num),
@@ -803,7 +812,11 @@ def parse_args_and_config():
     parser.add_argument("--start_seed", type=int, default=None)
     parser.add_argument("--episode_offset", type=int, default=0)
     parser.add_argument("--test_num", type=int, default=100)
+    parser.add_argument("--max-rollout-steps", type=int, default=None,
+                        help="Maximum action steps per policy rollout; defaults to the task's limit.")
     args = parser.parse_args()
+    if args.max_rollout_steps is not None and args.max_rollout_steps <= 0:
+        parser.error("--max-rollout-steps must be positive")
 
     with open(args.config, "r", encoding="utf-8") as f:
         config = yaml.safe_load(f)

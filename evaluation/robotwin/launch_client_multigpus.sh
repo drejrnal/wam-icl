@@ -10,6 +10,11 @@ ZERO_WAM_ROOT=$(cd "${SCRIPT_DIR}/../.." && pwd -P)
 SAVE_ROOT=${1:-${ZERO_WAM_ROOT}/results}
 SEED=${SEED:-0}
 TEST_NUM=${TEST_NUM:-100}
+# Leave unset to use RoboTwin's task-specific action limit.
+rollout_args=()
+if [[ -n "${MAX_ROLLOUT_STEPS:-}" ]]; then
+  rollout_args+=(--max-rollout-steps "${MAX_ROLLOUT_STEPS}")
+fi
 START_PORT=${START_PORT:-29556}
 TARGET_TEXT_CFG=${TARGET_TEXT_CFG:-1}
 ICL_CFG=${ICL_CFG:-5}
@@ -95,6 +100,7 @@ for i in "${!TASKS[@]}"; do
     "${icl_args[@]}" \
     --icl_seed "${ICL_SEED}" \
     --test_num "${TEST_NUM}" \
+    "${rollout_args[@]}" \
     --overrides \
     --task_name "${task_name}" \
     --task_config demo_clean \
