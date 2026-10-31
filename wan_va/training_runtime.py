@@ -70,12 +70,18 @@ class TrainingRuntime:
         if self.validation_loader is None:
             return
         saved_rng = rng_state()
-        previous = {k:self.config[k] for k in ['drop_icl','frame_chunk_size','attn_window']}
+        keys = ['drop_icl', 'frame_chunk_size', 'attn_window']
+        progress_enabled = getattr(self, 'enable_progress', False)
+        if progress_enabled:
+            keys.append('progress_condition_noise_std')
+        previous = {k:self.config[k] for k in keys}
         was_training = self.transformer.training
         self.config.update(drop_icl=0.0 if getattr(self.config, 'use_icl', True) else 1.0,
                            frame_chunk_size=2, attn_window=64)
+        if progress_enabled:
+            self.config.progress_condition_noise_std = 0.0
         self.transformer.eval()
-        totals = torch.zeros(3 + (self.config.num_mcp_modules if self.enable_mcp else 0), device=self.device, dtype=torch.float64)
+        totals = torch.zeros(3 + (2 if progress_enabled else 0) + (self.config.num_mcp_modules if self.enable_mcp else 0), device=self.device, dtype=torch.float64)
         try:
             for batch_idx, batch in enumerate(self.validation_loader):
                 limit = int(getattr(self.config, 'validation_max_batches', 0))
@@ -87,7 +93,8 @@ class TrainingRuntime:
                 inputs = self._prepare_input_dict(self.convert_input_format(batch))
                 output = self.transformer(inputs, train_mode=True)
                 video, action, mcp = self.compute_loss(inputs, output)
-                values = torch.stack([video, action, *mcp]).double() * self.gradient_accumulation_steps
+                extra = [self.progress_loss, self.progress_denoising_mae] if progress_enabled else []
+                values = torch.stack([video, action, *mcp, *extra]).double() * self.gradient_accumulation_steps
                 if not torch.isfinite(values).all():
                     raise FloatingPointError('Non-finite validation loss')
                 # Padded distributed samples execute the same collectives but do
@@ -105,7 +112,9 @@ class TrainingRuntime:
             dist.all_reduce(totals)
             metrics = (totals[:-1]/totals[-1].clamp_min(1)).cpu().tolist()
             result = {'step':self.step, 'episodes':int(totals[-1].item()),
-                      'video_loss':metrics[0], 'action_loss':metrics[1], 'mcp_losses':metrics[2:]}
+                      'video_loss':metrics[0], 'action_loss':metrics[1], 'mcp_losses':metrics[2:] if self.enable_mcp else []}
+            if progress_enabled:
+                result.update(progress_flow_loss=metrics[2], progress_denoising_mae=metrics[3])
             if self.config.rank == 0:
                 with (Path(self.config.save_root)/'validation.jsonl').open('a') as f:
                     f.write(json.dumps(result)+'\n')
@@ -113,7 +122,9 @@ class TrainingRuntime:
                 if getattr(self.config, 'enable_wandb', False):
                     values = {'validation/video_loss':metrics[0], 'validation/action_loss':metrics[1],
                               'validation/episodes':result['episodes']}
-                    values.update({f'validation/mcp_depth_{i+1}':value for i,value in enumerate(metrics[2:])})
+                    values.update({f'validation/mcp_depth_{i+1}':value for i,value in enumerate(result['mcp_losses'])})
+                    if progress_enabled:
+                        values.update({'validation/progress_flow_loss':metrics[2], 'validation/progress_denoising_mae':metrics[3]})
                     self.wandb.log(values, step=self.step, commit=False)
             return result
         finally:
@@ -129,6 +140,13 @@ class TrainingRuntime:
         keys = ['learning_rate', 'warmup_steps', 'beta1', 'beta2', 'weight_decay',
                 'gradient_accumulation_steps', 'batch_size', 'drop_icl', 'droptext_target',
                 'frame_chunk_size', 'attn_window', 'train_sample_limit', 'use_icl', 'seed']
+        # Keep legacy contracts stable; progress runs additionally pin model and masks.
+        if getattr(self.config, 'enable_progress', False):
+            keys += ['enable_progress', 'enable_mcp', 'progress_loss_weight',
+                     'progress_condition_noise_std', 'progress_snr_shift',
+                     'noisy_img_prob', 'obs_cam_keys', 'icl_fps', 'train_sample_id',
+                     'max_norm', 'skip_step_grad_norm_multiplier', 'snr_shift',
+                     'action_snr_shift', 'video_loss_reweight', 'action_loss_reweight']
         return {key:getattr(self.config, key, None) for key in keys}
 
     def save_checkpoint(self):

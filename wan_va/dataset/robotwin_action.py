@@ -63,6 +63,7 @@ def preprocess_robotwin_actions(
     inverse_used_action_channel_ids,
     history_size,
     required_size,
+    mask_terminal=False,
 ):
     """Build the normalized 30-D action target for Robotwin training."""
     relative_action = relative_robotwin_action(action, state)
@@ -98,6 +99,14 @@ def preprocess_robotwin_actions(
     history_mask = np.repeat(action_mask[:1], history_size, axis=0)
     normalized = np.concatenate([history_action, normalized], axis=0)
     action_mask = np.concatenate([history_mask, action_mask], axis=0)
+    if mask_terminal:
+        # Frame N-1 is the terminal observation: it has no outgoing transition.
+        action_mask[-1] = False
+        action_mask[:history_size] = False
+        missing = max(required_size - normalized.shape[0], 0)
+        normalized = np.pad(normalized, ((0, missing), (0, 0)))
+        action_mask = np.pad(action_mask, ((0, missing), (0, 0)))
+        normalized[~action_mask] = 0
     if normalized.shape[0] < required_size:
         raise ValueError(
             f"action segment has {normalized.shape[0]} rows after history padding, "

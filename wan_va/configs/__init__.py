@@ -14,7 +14,11 @@ from .va_demo_i2va import va_demo_i2va_cfg
 
 from .va_robotwin_robot_demo_train_cfg import va_robotwin_robot_demo_train_cfg
 
+from .va_robotwin_progress_train_cfg import va_robotwin_progress_train_cfg
+
 VA_CONFIGS = {
+    "robotwin_progress_train": va_robotwin_progress_train_cfg,
+    "robotwin_progress": va_robotwin_progress_train_cfg,
     'robotwin_robot_demo_train': va_robotwin_robot_demo_train_cfg,
     'robotwin': va_robotwin_cfg,
     'franka': va_franka_cfg,
@@ -31,6 +35,7 @@ VA_CONFIGS = {
 }
 
 TRAIN_DATASET_CONFIGS = {
+    "robotwin_progress": va_robotwin_progress_train_cfg,
     'robotwin_robot_demo': va_robotwin_robot_demo_train_cfg,
     'robotwin': va_robotwin_train_cfg,
     'agibot': va_agibot_train_cfg,

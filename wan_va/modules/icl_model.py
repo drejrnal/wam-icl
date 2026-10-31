@@ -5,7 +5,9 @@ The original Next-Forcing model is intentionally kept in ``model.py``.  This
 module contains the additional action expert and the cache metadata required by
 the released ICL checkpoints.  ICL tokens are persistent cache entries: target
 video queries may attend to them, while action queries cannot attend to them
-directly.
+directly. Optional progress tokens denoise a scalar phase using only the full
+demonstration and causally safe real-observation context. Explicit progress
+conditioning is added solely to target-video inputs.
 """
 
 import math
@@ -186,6 +188,70 @@ class ICLAttentionBackend:
         return cls.self_mask
 
     @classmethod
+    def build_progress_training_mask(
+        cls, roles, positions, boundaries, groups, key_valid, window_size,
+        device, compile_mask=True,
+    ):
+        """Strict causal context for progress without future-target leakage.
+
+        Roles: 0 noisy video, 1 observed video, 2 demo, 3 progress, 4 noisy
+        action, 5 clean action, 6 teacher-forced future video. Positions are
+        exact latent indices. Observations stay independent of future targets
+        and progress conditions; only actions read the future condition stream.
+        """
+        def mask_mod(b, h, q, k):
+            qr, kr = roles[q], roles[k]
+            nearby = (window_size == -1) | ((positions[q] - positions[k]).abs() <= window_size)
+            history = (kr == 1) & (positions[k] <= boundaries[q]) & nearby
+            demo = kr == 2
+            clean_video = (qr == 1) & (demo | ((kr == 1) & (positions[k] <= positions[q]) & nearby))
+            demonstration = (qr == 2) & demo
+            progress = (qr == 3) & (demo | history | ((kr == 3) & (q == k)))
+            noisy_video = (qr == 0) & (demo | history | ((kr == 0) & (groups[q] == groups[k])))
+            future_video = (qr == 6) & (demo | history | ((kr == 6) & (groups[q] == groups[k])))
+            noisy_action = (qr == 4) & (
+                history
+                | ((kr == 5) & (positions[k] <= boundaries[q]) & nearby)
+                | (((kr == 6) | (kr == 4)) & (groups[q] == groups[k]))
+            )
+            clean_action = (qr == 5) & (
+                ((kr == 1) & (positions[k] <= positions[q]) & nearby)
+                | ((kr == 5) & (positions[k] <= positions[q]) & nearby)
+            )
+            return (roles[q] >= 0) & key_valid[k] & (
+                clean_video | demonstration | progress | noisy_video | future_video | noisy_action | clean_action
+            )
+
+        builder = _compiled_create_block_mask if compile_mask else create_block_mask
+        cls.self_mask = builder(mask_mod, 1, 1, len(roles), len(roles), device=device, _compile=compile_mask)
+        return cls.self_mask
+
+    @classmethod
+    def build_progress_stream_mask(
+        cls, query_types, query_seq, query_frame, query_cache_types,
+        key_types, key_seq, key_frame, key_cache_types, device,
+        compile_mask=True,
+    ):
+        """Keep observation/demo cache representations safe for later progress."""
+        def mask_mod(b, h, q, k):
+            valid = (key_types[k] >= 0) & (query_seq[q] == key_seq[k])
+            demo = key_cache_types[k] == ICL_CACHE_TYPE
+            observed_video = (key_cache_types[k] == OBSERVATION_CACHE_TYPE) & (key_types[k] == 0)
+            demo_query = query_cache_types[q] == ICL_CACHE_TYPE
+            observed_query = (query_cache_types[q] == OBSERVATION_CACHE_TYPE) & (query_types[q] == 0)
+            predicted_video = (query_types[q] == 0) & (query_cache_types[q] == PREDICTION_CACHE_TYPE)
+            action = query_types[q] == 1
+            return valid & (
+                (demo_query & demo)
+                | (observed_query & (demo | (observed_video & (key_frame[k] <= query_frame[q]))))
+                | (predicted_video & (demo | observed_video | ((key_types[k] == 0) & (key_cache_types[k] == PREDICTION_CACHE_TYPE))))
+                | (action & ~demo)
+            )
+        builder = _compiled_create_block_mask if compile_mask else create_block_mask
+        cls.self_mask = builder(mask_mod, 1, 1, len(query_types), len(key_types), device=device, _compile=compile_mask)
+        return cls.self_mask
+
+    @classmethod
     def build_cross_mask(
         cls,
         query_seq_ids: torch.Tensor,
@@ -219,6 +285,13 @@ class ICLAttentionBackend:
         query = query.transpose(1, 2)
         key = key.transpose(1, 2)
         value = value.transpose(1, 2)
+        if query.device.type == "cpu":
+            q_ids = torch.arange(query.shape[-2], device=query.device)[:, None]
+            k_ids = torch.arange(key.shape[-2], device=key.device)[None, :]
+            allowed = block_mask.mask_mod(0, 0, q_ids, k_ids)
+            return F.scaled_dot_product_attention(
+                query, key, value, attn_mask=allowed
+            ).transpose(1, 2)
         half_dtypes = (torch.float16, torch.bfloat16)
         if query.dtype not in half_dtypes:
             query = query.to(torch.bfloat16)
@@ -595,7 +668,7 @@ class WanICLTransformerBlock(nn.Module):
 
 
 class WanICLTransformer3DModel(ModelMixin, ConfigMixin):
-    """Inference model for the released Robotwin ICL checkpoints."""
+    """Robotwin ICL training/inference with optional progress flow supervision."""
 
     _supports_gradient_checkpointing = False
     _no_split_modules = ["WanICLTransformerBlock"]
@@ -627,8 +700,11 @@ class WanICLTransformer3DModel(ModelMixin, ConfigMixin):
         num_mcp_modules=4,
         mcp_blocks_per_group=1,
         mcp_hidden_collect_layers=(3, 11, 19, 29),
+        enable_progress=False,
     ):
         super().__init__()
+        if enable_progress and enable_mcp:
+            raise ValueError("Progress conditioning requires enable_mcp=False")
         self.patch_size = tuple(patch_size)
         self.num_attention_heads = num_attention_heads
         self.attention_head_dim = attention_head_dim
@@ -675,6 +751,16 @@ class WanICLTransformer3DModel(ModelMixin, ConfigMixin):
             [WanICLTransformerBlock(**block_kwargs) for _ in range(num_layers)]
         )
 
+        self.enable_progress = enable_progress
+        if enable_progress:
+            self.progress_input = nn.Linear(1, self.inner_dim)
+            self.progress_time_embedder = deepcopy(self.condition_embedder.time_embedder)
+            self.progress_time_proj = nn.Linear(self.inner_dim, self.inner_dim * 6)
+            self.progress_condition = nn.Sequential(
+                nn.Linear(1, self.inner_dim), nn.SiLU(),
+                nn.Linear(self.inner_dim, self.inner_dim),
+            )
+            self.progress_output = nn.Linear(self.inner_dim, 1)
         self.enable_mcp = enable_mcp
         self.mcp_hidden_collect_layers = list(mcp_hidden_collect_layers)
         if enable_mcp:
@@ -764,7 +850,7 @@ class WanICLTransformer3DModel(ModelMixin, ConfigMixin):
     def cache_counts(self) -> dict[int, int]:
         if self.cache_type_ids_cache is None:
             return {}
-        valid_tokens = self.frame_ids_cache != -1
+        valid_tokens = (self.frame_ids_cache != -1) & (self.type_ids_cache >= 0)
         return {
             cache_type: int(
                 ((self.cache_type_ids_cache == cache_type) & valid_tokens).sum()
@@ -813,7 +899,7 @@ class WanICLTransformer3DModel(ModelMixin, ConfigMixin):
         cache_type_ids,
     ) -> None:
         stored_types = query_types.clone()
-        stored_types[cache_type_ids == ICL_CACHE_TYPE] = ICL_CACHE_TYPE
+        stored_types[(cache_type_ids == ICL_CACHE_TYPE) & (stored_types >= 0)] = ICL_CACHE_TYPE
         for name, value in (
             ("type_ids_cache", stored_types),
             ("seq_ids_cache", query_seq_ids),
@@ -1002,6 +1088,8 @@ class WanICLTransformer3DModel(ModelMixin, ConfigMixin):
         return outputs
 
     def forward_train(self, input_dict):
+        if self.enable_progress:
+            return self._forward_training_progress(input_dict)
         latent = input_dict["latent_dict"]
         action = input_dict["action_dict"]
         if latent["noisy_latents"].shape[0] != 1:
@@ -1201,6 +1289,203 @@ class WanICLTransformer3DModel(ModelMixin, ConfigMixin):
             return latent_output, action_output, mcp_outputs
         return latent_output, action_output
 
+    def initialize_missing_progress_parameters(self, missing_keys, seed=42):
+        """Initialize checkpoint additions outside Diffusers' no-init context.
+
+        All ranks use the same seed, while the caller's RNG state is preserved.
+        Loaded progress tensors are retained when a partially upgraded checkpoint
+        is restored. from_pretrained must materialize parameters before this call.
+        """
+        missing = set(missing_keys)
+        with torch.random.fork_rng(devices=[]):
+            torch.random.default_generator.manual_seed(seed)
+            for name, module in self.named_modules():
+                if not name.startswith("progress_") or not isinstance(module, nn.Linear):
+                    continue
+                for key, parameter in list(module.named_parameters(recurse=False)):
+                    if parameter.is_meta:
+                        if f"{name}.{key}" not in missing:
+                            raise RuntimeError(f"Loaded progress tensor {name}.{key} is still on meta")
+                        module._parameters[key] = nn.Parameter(
+                            torch.empty(parameter.shape, device="cpu", dtype=parameter.dtype),
+                            requires_grad=parameter.requires_grad,
+                        )
+                state = module.state_dict()
+                retained = {key: value.detach().clone() for key, value in state.items()
+                            if f"{name}.{key}" not in missing}
+                if len(retained) == len(state):
+                    continue
+                if any(value.is_meta for value in state.values()):
+                    raise RuntimeError("Progress checkpoint additions must be materialized before initialization")
+                module.reset_parameters()
+                module.load_state_dict(retained, strict=False)
+
+    def _embed_progress(self, progress):
+        noisy = progress["noisy_progress"].to(dtype=self.progress_input.weight.dtype)
+        if noisy.ndim != 3 or noisy.shape[-1] != 1:
+            raise ValueError("noisy_progress must have shape [B, P, 1]")
+        timesteps = progress["timesteps"].reshape(noisy.shape[:2])
+        hidden = self.progress_input(noisy)
+        freq = self.condition_embedder.timesteps_proj(timesteps.flatten())
+        temb = self.progress_time_embedder(freq.to(hidden.dtype)).reshape(*noisy.shape[:2], -1)
+        modulation = self.progress_time_proj(F.silu(temb)).unflatten(2, (6, -1))
+        return hidden, temb, modulation
+
+    def _progress_output(self, hidden, temb):
+        shift, scale = (self.scale_shift_table[None] + temb[:, :, None]).unbind(2)
+        hidden = (self.norm_out(hidden.float()) * (1 + scale) + shift).to(hidden.dtype)
+        return self.progress_output(hidden)
+
+    def _video_token_valid(self, stream):
+        latent = stream.get("latent", stream.get("noisy_latents"))
+        mask = stream.get("video_mask")
+        if mask is None:
+            mask = torch.ones_like(latent[:, :1], dtype=torch.bool)
+        else:
+            mask = mask.to(device=latent.device, dtype=torch.bool).expand_as(latent[:, :1])
+        return rearrange(
+            mask, "b c (f pt) (h ph) (w pw) -> b (f h w) (c pt ph pw)",
+            pt=self.patch_size[0], ph=self.patch_size[1], pw=self.patch_size[2],
+        ).all(-1)[0]
+
+    @staticmethod
+    def _action_token_valid(stream):
+        latent = stream["latent"]
+        mask = stream.get("actions_mask", stream.get("action_mask"))
+        if mask is None:
+            return torch.ones(latent.shape[2] * latent.shape[3] * latent.shape[4], device=latent.device, dtype=torch.bool)
+        return rearrange(mask.to(device=latent.device, dtype=torch.bool).expand_as(latent), "b c f h w -> b (f h w) c").any(-1)[0]
+
+    def _forward_training_progress(self, input_dict):
+        """Joint video/action/progress flow training with teacher-forced conditioning."""
+        latent, action, progress = (input_dict[key] for key in ("latent_dict", "action_dict", "progress_dict"))
+        if latent["noisy_latents"].shape[0] != 1:
+            raise ValueError("Progress ICL training requires batch_size=1 per rank")
+        if self.patch_size[0] != 1:
+            raise ValueError("Progress boundaries require temporal patch_size=1")
+        noisy, video_temb, noisy_time = self._training_embed(latent["noisy_latents"], latent["timesteps"], "video")
+        clean, _, clean_time = self._training_embed(latent["latent"], latent["cond_timesteps"], "video")
+        a_noisy, action_temb, a_noisy_time = self._training_embed(action["noisy_latents"], action["timesteps"], "action")
+        a_clean, _, a_clean_time = self._training_embed(action["latent"], action["cond_timesteps"], "action")
+        p_hidden, p_temb, p_time = self._embed_progress(progress)
+        device = noisy.device
+        p_count = p_hidden.shape[1]
+        boundary = progress["boundary_latent_indices"].to(device=device, dtype=torch.long)
+        frame_to_boundary = progress["frame_to_boundary"].to(device=device, dtype=torch.long)
+        frames = latent["latent"].shape[2]
+        if boundary.shape != (p_count,) or frame_to_boundary.shape != (frames,):
+            raise ValueError("Progress boundary and frame mapping shapes do not match video/progress")
+        if (frame_to_boundary < 0).any() or (frame_to_boundary >= p_count).any():
+            raise ValueError("Every video frame needs a valid progress boundary index")
+        if (boundary < 0).any() or (boundary >= frames).any():
+            raise ValueError("Progress boundary must refer to an observed latent frame")
+        video_frames = latent["grid_id"][0, 0].long()
+        action_frames = action["grid_id"][0, 0].long()
+        video_groups = frame_to_boundary[video_frames]
+        action_groups = frame_to_boundary[action_frames.clamp(0, frames - 1)]
+        condition = progress["condition"].to(dtype=noisy.dtype, device=device)
+        if condition.shape != (1, p_count, 1):
+            raise ValueError("Progress condition must have shape [B, P, 1]")
+        video_condition = self.progress_condition(condition)[:, video_groups]
+        noisy = noisy + video_condition
+        # Original Zero-WAM action training uses teacher-forced future video,
+        # not the video denoising stream. Keep a separate conditioned copy so
+        # true observation/history features remain safe for progress prediction.
+        # With clean conditioning (the progress default), this is the same
+        # t=0 prediction-role representation cached before inference actions.
+        future_condition = clean + video_condition
+        icl = input_dict["icl_latent_dict"]
+        demo, _, demo_time = self._training_embed(icl["latent"], icl["timesteps"], "video")
+        nv, nd, na = noisy.shape[1], demo.shape[1], a_noisy.shape[1]
+        hs_latent = torch.cat([noisy, clean, demo, p_hidden, future_condition], 1)
+        hs_action = torch.cat([a_noisy, a_clean], 1)
+        latent_time = torch.cat([noisy_time, clean_time, demo_time, p_time, clean_time], 1)
+        action_time = torch.cat([a_noisy_time, a_clean_time], 1)
+        p_grid = torch.zeros(4, p_count, device=device, dtype=latent["grid_id"].dtype)
+        p_grid[0] = boundary
+        p_grid[1:3] = -2  # a distinct non-spatial rotary position for progress
+        grid = torch.cat([latent["grid_id"][0], latent["grid_id"][0], icl["grid_id"][0], p_grid, latent["grid_id"][0],
+                          action["grid_id"][0], action["grid_id"][0]], 1)
+        roles = torch.cat([torch.full((n,), role, device=device, dtype=torch.long)
+                           for role, n in [(0, nv), (1, nv), (2, nd), (3, p_count), (6, nv), (4, na), (5, na)]])
+        demo_frames = icl["grid_id"][0, 0].long()
+        positions = torch.cat([video_frames, video_frames, demo_frames, boundary, video_frames, action_frames, action_frames])
+        boundaries = torch.cat([boundary[video_groups], video_frames, demo_frames, boundary,
+                                boundary[video_groups], boundary[action_groups], action_frames])
+        groups = torch.cat([video_groups, video_groups, torch.full_like(demo_frames, -1),
+                            torch.arange(p_count, device=device), video_groups, action_groups, action_groups])
+        video_valid = self._video_token_valid(latent)
+        action_valid = self._action_token_valid(action)
+        progress_valid = progress["valid_mask"].to(device=device, dtype=torch.bool).reshape(-1)
+        noisy_video_valid = video_valid & (video_frames > 0)
+        valid = torch.cat([noisy_video_valid, video_valid, self._video_token_valid(icl), progress_valid,
+                           noisy_video_valid, action_valid, action_valid])
+        cross_seq = torch.zeros_like(roles)
+        cross_seq[nv * 2:nv * 2 + nd] = 1
+        padding = (-len(roles)) % 128
+        hs_pad = noisy.new_zeros(1, padding, self.inner_dim)
+        rope = F.pad(self.rope(grid[None])[:, :, None], (0, 0, 0, 0, 0, padding))
+        roles, positions, boundaries, groups, cross_seq = [F.pad(x, (0, padding), value=-1)
+                                                         for x in (roles, positions, boundaries, groups, cross_seq)]
+        valid = F.pad(valid, (0, padding), value=False)
+        compile_mask = device.type == "cuda"
+        self_mask = ICLAttentionBackend.build_progress_training_mask(
+            roles, positions, boundaries, groups, valid, input_dict["window_size"], device, compile_mask,
+        )
+        text = input_dict["text_emb"].to(device=device, dtype=self.condition_embedder.text_embedder.linear_1.weight.dtype)
+        text = self.condition_embedder.text_embedder(text)
+        cross_mask = ICLAttentionBackend.build_cross_mask(cross_seq, input_dict["encoder_seq_ids"].to(device), device, compile_mask)
+        self._set_masks(self.blocks, self_mask, cross_mask)
+        for block in self.blocks:
+            hs_latent, hs_action = block(hs_latent, hs_action, hs_pad, text, latent_time, action_time, rope)
+        video = hs_latent[:, :nv]
+        shift, scale = (self.scale_shift_table[None] + video_temb[:, :, None]).unbind(2)
+        video = self.proj_out((self.norm_out(video.float()) * (1 + scale) + shift).to(video.dtype))
+        video = rearrange(video, "b l (n c) -> b (l n) c", n=math.prod(self.patch_size))
+        actions = hs_action[:, :na]
+        shift, scale = (self.scale_shift_table_action[None] + action_temb[:, :, None]).unbind(2)
+        actions = self.action_proj_out((self.action_norm_out(actions.float()) * (1 + scale) + shift).to(actions.dtype))
+        p_output = self._progress_output(hs_latent[:, nv * 2 + nd:nv * 2 + nd + p_count], p_temb)
+        return video, actions, p_output
+
+    def _forward_progress(self, input_dict, cache_name):
+        """Denoise one progress token without changing the persistent KV cache."""
+        hidden, temb, time_proj = self._embed_progress(input_dict["progress_dict"])
+        if hidden.shape[:2] != (1, 1):
+            raise ValueError("Inference progress requires [1, 1, 1] noisy_progress")
+        device = hidden.device
+        if self.type_ids_cache is None:
+            raise RuntimeError("Cache the demonstration and real observation before predicting progress")
+        eligible = ((self.cache_type_ids_cache == ICL_CACHE_TYPE) |
+                    ((self.cache_type_ids_cache == OBSERVATION_CACHE_TYPE) & (self.type_ids_cache == 0)))
+        eligible &= self.type_ids_cache >= 0
+        valid_observation = ((self.cache_type_ids_cache == OBSERVATION_CACHE_TYPE)
+                             & (self.type_ids_cache == 0) & (self.seq_ids_cache == 0))
+        if not valid_observation.any():
+            raise RuntimeError("Progress prediction requires a valid cached robot observation")
+        latest = input_dict["progress_dict"].get("boundary_latent_indices")
+        latest = self.frame_ids_cache[valid_observation].max() if latest is None else latest.reshape(-1)[-1]
+        query_seq = torch.full((128,), -1, device=device, dtype=torch.long)
+        query_seq[0] = 0  # Progress is predicted from the conditional CFG branch.
+        own = torch.arange(128, device=device) == 0
+        eligible = torch.cat([eligible & (self.seq_ids_cache == query_seq[0]), own])
+        def mask_mod(b, h, q, k):
+            return (q == 0) & eligible[k]
+        self_mask = create_block_mask(mask_mod, 1, 1, 128, len(eligible), device=device)
+        text = input_dict["text_emb"].to(device=device, dtype=self.condition_embedder.text_embedder.linear_1.weight.dtype)
+        text = self.condition_embedder.text_embedder(text)
+        encoder_seq = input_dict.get("encoder_seq_ids", torch.zeros(text.shape[1], device=device, dtype=torch.long)).to(device)
+        cross_mask = ICLAttentionBackend.build_cross_mask(query_seq, encoder_seq, device, compile_mask=device.type == "cuda")
+        self._set_masks(self.blocks, self_mask, cross_mask)
+        grid = torch.zeros(1, 4, 1, device=device)
+        grid[:, 0] = latest
+        grid[:, 1:3] = -2
+        rope = F.pad(self.rope(grid)[:, :, None], (0, 0, 0, 0, 0, 127))
+        pad = hidden.new_zeros(1, 127, self.inner_dim)
+        for block in self.blocks:
+            hidden, _ = block(hidden, None, pad, text, time_proj, None, rope, update_cache=0, cache_name=cache_name)
+        return self._progress_output(hidden, temb)
+
     def _forward_stream(
         self,
         input_dict,
@@ -1253,6 +1538,19 @@ class WanICLTransformer3DModel(ModelMixin, ConfigMixin):
                     f"{name} has {value.numel()} entries for {token_count} tokens"
                 )
 
+        token_valid = stream.get("token_valid")
+        if token_valid is not None:
+            token_valid = token_valid.to(device=device, dtype=torch.bool).reshape(-1)
+            if token_valid.numel() != token_count:
+                raise ValueError("token_valid must provide one flag per stream token")
+            query_type = query_type.masked_fill(~token_valid, -1)
+        if self.enable_progress and mode == "video" and "progress_condition" in input_dict:
+            supplied = input_dict["progress_condition"].to(device=device, dtype=hidden_states.dtype)
+            if supplied.shape != (1, 1, 1):
+                raise ValueError("Inference progress_condition must have shape [1, 1, 1]")
+            prediction = (cache_types == PREDICTION_CACHE_TYPE).to(hidden_states.dtype)
+            hidden_states = hidden_states + self.progress_condition(supplied) * prediction[None, :, None]
+
         padded_length = 128 - token_count % 128
         hs_pad = hidden_states.new_zeros(1, padded_length, self.inner_dim)
         rotary_emb = F.pad(rotary_emb, (0, 0, 0, 0, 0, padded_length))
@@ -1283,17 +1581,19 @@ class WanICLTransformer3DModel(ModelMixin, ConfigMixin):
             if self.frame_ids_cache is None
             else torch.cat([self.frame_ids_cache, query_frame])
         )
-        self_mask = ICLAttentionBackend.build_self_mask(
-            query_type,
-            key_type,
-            query_seq,
-            key_seq,
-            query_frame,
-            key_frame,
-            self.attn_window,
-            device,
-            compile_mask=mode != "action",
-        )
+        if self.enable_progress:
+            key_cache_types = cache_types if self.cache_type_ids_cache is None else torch.cat([self.cache_type_ids_cache, cache_types])
+            self_mask = ICLAttentionBackend.build_progress_stream_mask(
+                query_type, query_seq, query_frame, cache_types,
+                key_type, key_seq, key_frame, key_cache_types, device,
+                compile_mask=mode != "action" and device.type == "cuda",
+            )
+        else:
+            self_mask = ICLAttentionBackend.build_self_mask(
+                query_type, key_type, query_seq, key_seq, query_frame, key_frame,
+                self.attn_window, device,
+                compile_mask=mode != "action" and device.type == "cuda",
+            )
 
         text_emb = input_dict["text_emb"]
         text_hidden_states = self.condition_embedder.text_embedder(text_emb)
@@ -1305,7 +1605,7 @@ class WanICLTransformer3DModel(ModelMixin, ConfigMixin):
             query_seq,
             encoder_seq,
             device,
-            compile_mask=mode != "action",
+            compile_mask=mode != "action" and device.type == "cuda",
         )
         self._set_masks(self.blocks, self_mask, cross_mask)
 
@@ -1367,6 +1667,12 @@ class WanICLTransformer3DModel(ModelMixin, ConfigMixin):
             raise ValueError("WanICLTransformer3DModel returns tuples or tensors")
         if train_mode:
             return self.forward_train(input_dict)
+        if mode == "forward_progress":
+            if not self.enable_progress:
+                raise ValueError("forward_progress requires enable_progress=True")
+            if update_cache:
+                raise ValueError("Progress denoising must not update persistent caches")
+            return self._forward_progress(input_dict, cache_name)
         if mode in ("forward_latent_only", "forward_latent_only_flash"):
             return self._forward_stream(
                 input_dict,

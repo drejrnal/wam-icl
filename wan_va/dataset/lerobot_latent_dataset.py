@@ -234,7 +234,7 @@ class LatentLeRobotDataset(LeRobotDataset):
         self.episodes = [
             episode_index
             for episode_index, episode in self.meta.episodes.items()
-            if episode.get('action_config')
+            if episode.get('action_config') or getattr(config, 'threeview_progress', False)
         ]
         if not self.episodes:
             raise ValueError(f'No episodes with action_config found in {self.root}')
@@ -501,7 +501,7 @@ class LatentLeRobotDataset(LeRobotDataset):
         for key in self.used_video_keys:
             latent_file = self._latent_file(meta, key)
             assert os.path.exists(latent_file)
-            latent_data = torch.load(latent_file, weights_only=False)
+            latent_data = torch.load(latent_file, map_location="cpu", weights_only=False)
             out[key] = latent_data
         
         return self._flatten_latent_dict(out)
@@ -579,7 +579,10 @@ class LatentLeRobotDataset(LeRobotDataset):
                 torch.from_numpy(action_mask_aligned).bool(),
             )
         act_shift = max(int(latent_frame_ids[0] - local_start_frame), 0)
-        frame_stride = int(latent_frame_ids[1] - latent_frame_ids[0])
+        # The complete timeline uses a fixed 50 Hz / 12.5 Hz sampling grid.
+        # Its final interval can be shorter, including a two-frame episode.
+        frame_stride = (4 if getattr(self.config, 'threeview_progress', False)
+                        else int(latent_frame_ids[1] - latent_frame_ids[0]))
         action = action[act_shift:]
         state = state[act_shift:]
 
@@ -595,6 +598,7 @@ class LatentLeRobotDataset(LeRobotDataset):
             ),
             history_size=frame_stride * 4,
             required_size=required_action_num,
+            mask_terminal=getattr(self.config, 'threeview_progress', False),
         )
         action_aligned = rearrange(action_aligned, "(f n) c -> c f n 1", f=latent_frame_num)
         action_mask_aligned = rearrange(action_mask_aligned, "(f n) c -> c f n 1", f=latent_frame_num)

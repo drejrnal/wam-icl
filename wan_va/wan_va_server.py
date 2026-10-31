@@ -1,5 +1,6 @@
 # Copyright 2024-2025 The Robbyant Team Authors. All rights reserved.
 import argparse
+import json
 import os
 import time
 from functools import partial
@@ -60,6 +61,13 @@ class VA_Server:
             extra_one_step=True)
         self.scheduler.set_timesteps(1000, training=True)
         self.action_scheduler.set_timesteps(1000, training=True)
+        self.enable_progress = bool(getattr(job_config, 'enable_progress', False))
+        if self.enable_progress:
+            self.progress_scheduler = FlowMatchScheduler(
+                shift=float(getattr(job_config, 'progress_snr_shift', 1.0)),
+                sigma_min=0.0,
+                extra_one_step=True,
+            )
 
         model_root = job_config.model_path
 
@@ -92,12 +100,25 @@ class VA_Server:
             )
 
         self.use_icl_model = bool(getattr(job_config, 'use_icl_model', False))
+        if self.enable_progress and not self.use_icl_model:
+            raise ValueError('Progress inference requires the ICL model')
+        progress_kwargs = (
+            dict(enable_progress=True, enable_mcp=False)
+            if self.enable_progress else {}
+        )
+        transformer_path = (
+            getattr(job_config, 'transformer_path', '')
+            or resolve_model_component(model_root, 'transformer')
+        )
+        if self.enable_progress:
+            self._validate_progress_checkpoint(transformer_path)
         self.transformer = load_transformer(
-            getattr(job_config, 'transformer_path', '') or resolve_model_component(model_root, 'transformer'),
+            transformer_path,
             torch_dtype=self.dtype,
             torch_device=self.device,
-            disable_mcp=not self.use_icl_model,
+            disable_mcp=self.enable_progress or not self.use_icl_model,
             icl_model=self.use_icl_model,
+            **progress_kwargs,
         )
         shard_fn = shard_model
         self.transformer = _configure_model(model=self.transformer,
@@ -336,10 +357,54 @@ class VA_Server:
                                                           action_mask] *= 0
         return input_dict
 
+    def _progress_enabled(self):
+        return bool(getattr(self.job_config, 'enable_progress', False))
+
+    @staticmethod
+    def _validate_progress_checkpoint(transformer_path):
+        """Inference must not silently initialize an untrained progress branch."""
+        config_path = os.path.join(transformer_path, 'config.json')
+        with open(config_path, encoding='utf-8') as handle:
+            checkpoint_config = json.load(handle)
+        if not checkpoint_config.get('enable_progress', False):
+            raise ValueError(
+                'Progress inference requires an exported progress-trained Transformer; '
+                f'{transformer_path} has no trained progress branch'
+            )
+        if checkpoint_config.get('enable_mcp', True):
+            raise ValueError('Progress inference checkpoint must have MCP disabled')
+
+    def _robot_images(self, obs):
+        images = obs['obs'] if isinstance(obs['obs'], list) else [obs['obs']]
+        if not self._progress_enabled() or not images:
+            return images
+        keys = self.job_config.obs_cam_keys
+        declared = obs.get('camera_valid', {})
+        if not isinstance(declared, dict):
+            raise ValueError('camera_valid must map camera names to booleans')
+        previous = getattr(self, 'robot_camera_valid', None)
+        valid = []
+        for i, key in enumerate(keys):
+            available = all(key in frame and frame[key] is not None for frame in images)
+            good = bool(declared.get(key, previous[i] if previous is not None else available))
+            if good and not available:
+                raise ValueError(f'Camera {key} is declared valid but its frames are missing')
+            valid.append(good)
+        if not valid[0]:
+            raise ValueError('Progress inference requires the head camera')
+        if previous is not None and previous != valid:
+            raise ValueError('Camera availability must remain fixed until reset')
+        self.robot_camera_valid = valid
+        # Separate VAE batch entries preserve independent camera state. Invalid
+        # views are also masked at the Transformer token boundary.
+        return [
+            {key: frame[key] if good else np.zeros_like(frame[keys[0]])
+             for key, good in zip(keys, valid)}
+            for frame in images
+        ]
+
     def _encode_obs(self, obs):
-        images = obs['obs']
-        if not isinstance(images, list):
-            images = [images]
+        images = self._robot_images(obs)
         if len(images) < 1:
             return None
         videos = []
@@ -390,13 +455,10 @@ class VA_Server:
 
     def _encode_initial_obs(self, obs):
         """Encode the first Robotwin observation like the VA sync runtime."""
-        image = obs['obs']
-        if isinstance(image, list):
-            if len(image) != 1:
-                raise ValueError(
-                    "The initial observation must contain exactly one frame"
-                )
-            image = image[0]
+        images = self._robot_images(obs)
+        if len(images) != 1:
+            raise ValueError('The initial observation must contain exactly one frame')
+        image = images[0]
 
         self.streaming_vae.clear_cache()
         videos = []
@@ -423,6 +485,17 @@ class VA_Server:
     def _sample_icl_frame_indices(self, total_frames, src_fps, target_fps):
         if total_frames <= 0:
             raise ValueError("ICL video has no frames")
+        if self._progress_enabled():
+            if not np.isfinite(src_fps) or not 0 < target_fps <= src_fps:
+                raise ValueError('Progress demonstration requires valid source and target FPS')
+            last_grid = int(np.floor((total_frames - 1) * target_fps / src_fps + 1e-9))
+            indices = np.floor(
+                np.arange(last_grid + 1) * src_fps / target_fps + 1e-9
+            ).astype(np.int64)
+            if indices[-1] != total_frames - 1:
+                indices = np.append(indices, total_frames - 1)
+            padding = (-(len(indices) - 1)) % 4
+            return np.pad(indices, (0, padding), constant_values=total_frames - 1)
         if src_fps <= 0 or target_fps <= 0:
             return np.arange(total_frames, dtype=np.int64)
         output_frames = max(1, int(round(total_frames / src_fps * target_fps)))
@@ -434,7 +507,7 @@ class VA_Server:
     def _read_icl_video(self, video_path):
         target_h = int(self.job_config.icl_height)
         target_w = int(self.job_config.icl_width)
-        target_fps = int(self.job_config.icl_fps)
+        target_fps = float(self.job_config.icl_fps)
         frames = None
         decord_error = None
         try:
@@ -544,6 +617,16 @@ class VA_Server:
             raise ValueError(
                 f"ICL latent has {latent.shape[1]} channels; expected {expected_channels}"
             )
+        if self._progress_enabled():
+            expected_spatial = (
+                int(self.job_config.icl_height) // 16,
+                int(self.job_config.icl_width) // 16,
+            )
+            if latent.shape[-2:] != expected_spatial:
+                raise ValueError(
+                    f'Progress inference requires a head-only demonstration latent '
+                    f'with spatial shape {expected_spatial}, got {tuple(latent.shape[-2:])}'
+                )
         text_emb = self.prompt_embeds if text_emb is None else text_emb.to(self.device)
         latent = latent.to(device=self.device, dtype=self.dtype)
         patch_size = self.transformer.patch_size
@@ -605,6 +688,10 @@ class VA_Server:
         self.init_latent = None
         self.last_predicted_latents = None
         self.last_predicted_actions = None
+        self.robot_camera_valid = None
+        self.observed_latent_frames = 0
+        self.predicted_progress = None
+        self.progress_condition = None
         self.transformer.clear_cache(self.cache_name)
         self.streaming_vae.clear_cache()
         if self.streaming_vae_half is not None:
@@ -643,6 +730,8 @@ class VA_Server:
         if self.empty_text_emb is not None:
             self.negative_prompt_embeds = self.empty_text_emb.clone()
         self.use_icl = bool(use_icl)
+        if self._progress_enabled() and not self.use_icl:
+            raise ValueError('Progress inference requires a complete demonstration')
         self.video_guidance_scale = float(video_guidance_scale)
         self.icl_guidance_scale = float(icl_guidance_scale)
         self.use_icl_cfg = self.use_icl and self.icl_guidance_scale > 1.0
@@ -720,7 +809,7 @@ class VA_Server:
         )
         return cfg_active
 
-    def _prepare_icl_stream(self, data, timestep, mode, cache_type):
+    def _prepare_icl_stream(self, data, timestep, mode, cache_type, frame_st_id=None):
         #grid_id是token的<frame, height, width>坐标
         grid_id = get_mesh_id(
             data.shape[-3],
@@ -730,7 +819,8 @@ class VA_Server:
             // (self.transformer.patch_size[2] if mode == "video" else 1),
             0 if mode == "video" else 1,
             1,
-            self.job_config.frame_chunk_size * self.chunk_idx,
+            self.job_config.frame_chunk_size * self.chunk_idx
+            if frame_st_id is None else frame_st_id,
             action=False,
         ).to(self.device)
         stream_key = "latent_res_lst" if mode == "video" else "action_res_lst"
@@ -747,12 +837,99 @@ class VA_Server:
             },
             grid_key: grid_id,
         }
-        self._pack_icl_cfg(input_dict, mode, cache_type)
+        cfg_active = self._pack_icl_cfg(input_dict, mode, cache_type)
+        if mode == 'video' and self._progress_enabled():
+            valid = getattr(self, 'robot_camera_valid', None)
+            if valid is None:
+                raise ValueError('Camera availability must be established before video inference')
+            if data.shape[-1] % len(valid):
+                raise ValueError('Robot latent width does not match the camera count')
+            patch_f, patch_h, patch_w = self.transformer.patch_size
+            if patch_f != 1:
+                raise ValueError('Progress boundaries require temporal patch size 1')
+            width = data.shape[-1] // len(valid)
+            if width % patch_w or data.shape[-2] % patch_h or data.shape[2] % patch_f:
+                raise ValueError('Each camera latent must contain complete Transformer patches')
+            mask = torch.tensor(valid, device=data.device, dtype=torch.bool)
+            mask = mask.repeat_interleave(width).view(1, 1, 1, 1, -1)
+            mask = mask.expand(1, 1, data.shape[2], data.shape[-2], data.shape[-1])
+            if cfg_active:
+                mask = mask.repeat(1, 1, 2, 1, 1)
+            stream = input_dict[stream_key]
+            stream['noisy_latents'] = torch.where(mask, stream['noisy_latents'], 0)
+            stream['token_valid'] = mask[0, 0, ::patch_f, ::patch_h, ::patch_w].reshape(-1)
+            if cache_type == PREDICTION_CACHE_TYPE:
+                condition = getattr(self, 'progress_condition', None)
+                if condition is None:
+                    raise RuntimeError('Denoise progress before predicting future video')
+                input_dict['progress_condition'] = condition
+        elif mode == 'action' and self._progress_enabled():
+            stream = input_dict[stream_key]
+            valid = torch.ones(
+                input_dict[grid_key].shape[1], device=data.device, dtype=torch.bool
+            )
+            if self.chunk_idx == 0:
+                # The first action slice is the initial history placeholder,
+                # masked in training and omitted by the rollout client.
+                valid[:data.shape[-2] * data.shape[-1]] = False
+            stream['token_valid'] = valid
         return input_dict
 
+    def _infer_progress(self):
+        """Denoise one current-boundary progress value using real cached context."""
+        if not getattr(self, 'observed_latent_frames', 0):
+            raise RuntimeError('Cache the current observation before progress inference')
+        progress = torch.randn(1, 1, 1, device=self.device, dtype=self.dtype)
+        self.progress_scheduler.set_timesteps(
+            int(getattr(self.job_config, 'progress_num_inference_steps', 20))
+        )
+        for timestep in self.progress_scheduler.timesteps:
+            velocity = self.transformer(
+                {
+                    'progress_dict': {
+                        'noisy_progress': progress,
+                        'boundary_latent_indices': torch.tensor(
+                            [self.observed_latent_frames - 1],
+                            device=self.device, dtype=torch.long,
+                        ),
+                        'timesteps': torch.full(
+                            (1, 1), float(timestep), device=self.device, dtype=torch.float32
+                        ),
+                    },
+                    'text_emb': self.target_prompt_embeds.to(self.dtype),
+                    'encoder_seq_ids': torch.zeros(
+                        self.target_prompt_embeds.shape[1], device=self.device, dtype=torch.int
+                    ),
+                },
+                update_cache=0,
+                cache_name=self.cache_name,
+                mode='forward_progress',
+            )
+            progress = self.progress_scheduler.step(
+                velocity, timestep, progress, return_dict=False
+            )
+        if not torch.isfinite(progress).all():
+            raise RuntimeError('Progress denoising produced a non-finite prediction')
+        self.progress_condition = progress.clamp(-1, 1)
+        self.predicted_progress = float(((self.progress_condition + 1) / 2).item())
+        return self.progress_condition
+
     def _infer_icl(self, obs):
-        if self.chunk_idx == 0:
+        if self.chunk_idx == 0 and self.init_latent is None:
             self.init_latent = self._encode_initial_obs(obs)
+            if self._progress_enabled():
+                self.transformer(
+                    self._prepare_icl_stream(
+                        self.init_latent, 0, 'video', OBSERVATION_CACHE_TYPE,
+                        frame_st_id=0,
+                    ),
+                    update_cache=1,
+                    cache_name=self.cache_name,
+                    mode='forward_latent_only',
+                )
+                self.observed_latent_frames = 1
+        if self._progress_enabled():
+            self._infer_progress()
         latents = torch.randn(
             1,
             48,
@@ -803,6 +980,17 @@ class VA_Server:
                 input_dict["latent_res_lst"]["timesteps"][
                     ::self.job_config.frame_chunk_size
                 ] = 0
+                if self._progress_enabled():
+                    # The initial observation already has persistent OBS keys.
+                    # Keep the existing chunk layout without caching a second
+                    # copy as a generated frame (in either CFG branch).
+                    valid = input_dict['latent_res_lst']['token_valid'].reshape(
+                        -1,
+                        self.job_config.frame_chunk_size,
+                        self.latent_height // self.transformer.patch_size[1],
+                        self.latent_width // self.transformer.patch_size[2],
+                    )
+                    valid[:, 0] = False
             noise = self.transformer(
                 input_dict,
                 update_cache=int(last_step),
@@ -866,20 +1054,28 @@ class VA_Server:
         # Remove the generated video chunk before replacing it with encoded
         # observations. Window pruning happens after the matching action cache
         # is appended.
-        self.transformer.clear_prediction_cache(
-            -1, self.cache_name
-        )
-        latent_input = self._encode_obs(obs)
-        if self.chunk_idx == 0:
-            latent_input = torch.cat([self.init_latent, latent_input], dim=2)
         if self.last_predicted_actions is None:
             raise RuntimeError("Action history requested before the first ICL inference")
+        latent_input = self._encode_obs(obs)
+        if latent_input is None:
+            raise ValueError('Observation cache update requires new robot frames')
+        if self.chunk_idx == 0 and not self._progress_enabled():
+            latent_input = torch.cat([self.init_latent, latent_input], dim=2)
+        if self._progress_enabled():
+            expected = self.job_config.frame_chunk_size - int(self.chunk_idx == 0)
+            if latent_input.shape[2] != expected:
+                raise ValueError(
+                    f'Observation update contains {latent_input.shape[2]} latent frames; '
+                    f'expected {expected} for control chunk {self.chunk_idx}'
+                )
+        self.transformer.clear_prediction_cache(-1, self.cache_name)
         # Cache normalized model output directly to avoid a postprocess/preprocess
         # round trip.
         action_input = self.last_predicted_actions.to(latent_input)
 
         video_input = self._prepare_icl_stream(
-            latent_input, 0, "video", OBSERVATION_CACHE_TYPE
+            latent_input, 0, "video", OBSERVATION_CACHE_TYPE,
+            frame_st_id=self.observed_latent_frames if self._progress_enabled() else None,
         )
         self.transformer(
             video_input,
@@ -898,6 +1094,8 @@ class VA_Server:
             clean_window_cache=True,
         )
         self.chunk_idx += 1
+        if self._progress_enabled():
+            self.observed_latent_frames += latent_input.shape[2]
         logger.info(f"[ICL] cache after observation: {self.transformer.cache_counts()}")
 
     def _reset(
@@ -1177,7 +1375,10 @@ class VA_Server:
             if compute_kv_cache:
                 self._compute_icl_kv_cache(obs)
                 return dict()
-            return dict(action=self._infer_icl(obs))
+            result = dict(action=self._infer_icl(obs))
+            if self._progress_enabled():
+                result['progress'] = self.predicted_progress
+            return result
 
         if reset:
             logger.info(f"******************* Reset server ******************")

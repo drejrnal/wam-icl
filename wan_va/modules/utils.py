@@ -58,12 +58,30 @@ def load_transformer(
     icl_model=False,
     **kwargs
 ):
+    progress_init_seed = int(kwargs.pop("progress_init_seed", 42))
     model_cls = WanICLTransformer3DModel if icl_model else WanTransformer3DModel
-    model = model_cls.from_pretrained(
-        transformer_path,
-        torch_dtype=torch_dtype,
-        **kwargs
-    )
+    if kwargs.get("enable_progress", False):
+        if not icl_model:
+            raise ValueError("Progress conditioning requires icl_model=True")
+        kwargs["enable_mcp"] = False
+    elif not icl_model:
+        kwargs.pop("enable_progress", None)
+    # A legacy checkpoint has no progress tensors. Diffusers suppresses normal
+    # constructor initialization while loading; explicitly initialize missing
+    # additions after loading, before moving the model to CUDA. Disabling lazy
+    # materialization avoids leaving new tensors on the meta device.
+    if icl_model:
+        kwargs["low_cpu_mem_usage"] = False
+        kwargs["output_loading_info"] = True
+        model, loading_info = model_cls.from_pretrained(
+            transformer_path, torch_dtype=torch_dtype, **kwargs
+        )
+        if model.enable_progress:
+            model.initialize_missing_progress_parameters(loading_info["missing_keys"], seed=progress_init_seed)
+    else:
+        model = model_cls.from_pretrained(
+            transformer_path, torch_dtype=torch_dtype, **kwargs
+        )
     if disable_mcp and getattr(model, 'enable_mcp', False):
         model.disable_mcp_modules()
     # ``from_pretrained(torch_dtype=...)`` casts checkpoint parameters, but

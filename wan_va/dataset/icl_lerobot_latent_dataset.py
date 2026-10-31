@@ -27,6 +27,43 @@ from .lerobot_latent_dataset import (
 
 
 _EPISODE_FILE_RE = re.compile(r"^(episode_\d{6})(?:_\d+_\d+)?(\.[^.]+)$")
+ROBOTWIN_PROGRESS_CAMERAS = [
+    "observation.images.cam_high",
+    "observation.images.cam_left_wrist",
+    "observation.images.cam_right_wrist",
+]
+
+
+def _validate_progress_timeline(payload, label):
+    """Validate the full 50 Hz episode sampled at 12.5 Hz, with its endpoint."""
+    count = int(payload["original_frame_count"])
+    frames = int(payload["latent_num_frames"])
+    ids = torch.as_tensor(payload["frame_ids"], dtype=torch.long)
+    padding = torch.as_tensor(payload["frame_padding_mask"], dtype=torch.bool)
+    anchors = torch.as_tensor(payload["latent_anchor_frame_ids"], dtype=torch.long)
+    if count < 2:
+        raise ValueError(f"Progress requires at least two source frames: {label}")
+    if ids.ndim != 1 or padding.shape != ids.shape or anchors.shape != (frames,):
+        raise ValueError(f"Invalid timeline metadata shapes: {label}")
+    if ids.numel() != (frames - 1) * 4 + 1 or not torch.equal(ids[::4], anchors):
+        raise ValueError(f"Latent anchors do not match sampled frames: {label}")
+    expected = list(range(0, count, 4))
+    if expected[-1] != count - 1:
+        expected.append(count - 1)
+    real_count = len(expected)
+    if (ids.numel() < real_count or
+            not torch.equal(ids[:real_count], torch.tensor(expected)) or
+            padding[:real_count].any() or not padding[real_count:].all() or
+            not (ids[real_count:] == count - 1).all()):
+        raise ValueError(f"Invalid full-episode sampling or endpoint padding: {label}")
+    for field, expected_value in (("source_fps", 50), ("target_fps", 12.5),
+                                  ("source_frame_stride", 4)):
+        if field in payload and float(payload[field]) != expected_value:
+            raise ValueError(f"Unexpected {field} in {label}")
+    # A padded sampled frame can carry the first terminal latent anchor. Keep
+    # that supervision; only repeated latent anchors are invalid.
+    valid = torch.cat([torch.ones(1, dtype=torch.bool), anchors[1:] != anchors[:-1]])
+    return anchors, padding, valid, count
 
 
 def _normalize_path(value):
@@ -138,6 +175,8 @@ def _icl_repo_list(config):
 
 
 def icl_dataset_indexes_ready(config):
+    if getattr(config, 'threeview_progress', False):
+        return True  # This mode constructs metas directly from the frozen pair manifest.
     if not getattr(config, "enable_dataset_index_cache", True):
         return False
     if getattr(config, "rebuild_dataset_index_cache", False):
@@ -204,6 +243,63 @@ class ICLLeRobotLatentDataset(LatentLeRobotDataset):
         ]
         if not self.new_metas:
             raise ValueError(f"No manifest-matched ICL samples found in {self.root}")
+
+    def parse_meta(self, fingerprint=None, cache_payload=None):
+        if not getattr(self.config, 'threeview_progress', False):
+            return super().parse_meta(fingerprint, cache_payload)
+        self.new_metas = []
+        for key, sample in self._icl_episode_index.items():
+            if not key.startswith(self.root.name + '/'):
+                continue
+            if (sample['camera_order'] != self.used_video_keys or
+                    self.used_video_keys != ROBOTWIN_PROGRESS_CAMERAS):
+                raise ValueError('Manifest camera order differs from configuration')
+            for field in ('query_latent_paths', 'query_camera_valid'):
+                if set(sample[field]) != set(self.used_video_keys):
+                    raise ValueError(f'Missing or unexpected cameras in {field}')
+            if not sample['query_camera_valid'][self.used_video_keys[0]]:
+                raise ValueError('The head camera must be available')
+            if sample.get('demonstration_camera') != self.used_video_keys[0]:
+                raise ValueError('Progress training requires a head-only demonstration')
+            episode = int(sample['query_episode'])
+            length = int(self.meta.episodes[episode]['length'])
+            meta = dict(episode_index=episode, start_frame=0, end_frame=length, icl=sample)
+            if not self._check_meta(0, length, episode, meta):
+                raise FileNotFoundError(f'Missing three-view cache: {sample["sample_id"]}')
+            self.new_metas.append(meta)
+        return False
+
+    def _read_dataset_index_cache(self, fingerprint):
+        if getattr(self.config, 'threeview_progress', False):
+            return None  # Old index files can contain the discarded shared cutoff.
+        return super()._read_dataset_index_cache(fingerprint)
+
+    def load_hf_dataset(self):
+        if not getattr(self.config, 'threeview_progress', False):
+            return super().load_hf_dataset()
+        if self.action_processor is not None:
+            raise ValueError('Three-view progress data requires native Robotwin actions')
+        # Read only the small action/state columns. No Arrow/index artifacts are
+        # written into the frozen source collection or the preprocessed caches.
+        import datasets
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        tables = [
+            pq.read_table(self.root / self.meta.get_data_file_path(episode),
+                          columns=['action', 'observation.state'])
+            for episode in self.episodes
+        ]
+        return datasets.Dataset(pa.concat_tables(tables))
+
+    def _latent_file(self, meta, key):
+        sample = self._lookup_icl_sample(meta)
+        if sample and 'query_latent_paths' in sample:
+            path = Path(sample['query_latent_paths'][key])
+            if not path.is_absolute():
+                raise ValueError('Per-camera latent paths must be absolute')
+            return path
+        return super()._latent_file(meta, key)
 
     def _task_name(self):
         return self.root.name
@@ -274,7 +370,7 @@ class ICLLeRobotLatentDataset(LatentLeRobotDataset):
         return latent_file
 
     @staticmethod
-    def _load_human_latent(path):
+    def _load_human_latent(path, return_metadata=False):
         payload = torch.load(path, map_location="cpu", weights_only=False)
         required = (
             "latent",
@@ -303,7 +399,8 @@ class ICLLeRobotLatentDataset(LatentLeRobotDataset):
                 f"tensor={tuple(latent.shape)}, metadata={(frames, height, width)}"
             )
         # Wan pth files already contain model-normalized latents.
-        return latent.contiguous(), payload["text_emb"]
+        result = (latent.contiguous(), payload["text_emb"])
+        return (*result, payload) if return_metadata else result
 
     @staticmethod
     def _load_instruction_embedding(path):
@@ -315,10 +412,61 @@ class ICLLeRobotLatentDataset(LatentLeRobotDataset):
     def _get_range_latent_data(self, meta):
         data = super()._get_range_latent_data(meta)
         sample = self._lookup_icl_sample(meta)
+        if getattr(self.config, 'threeview_progress', False):
+            head = self.used_video_keys[0]
+            for key in self.used_video_keys:
+                payload = {field[len(key) + 1:]: value for field, value in data.items()
+                           if field.startswith(key + '.')}
+                _validate_progress_timeline(payload, key)
+                for field in ('frame_ids', 'frame_padding_mask', 'latent_anchor_frame_ids'):
+                    if not torch.equal(torch.as_tensor(data[f'{head}.{field}']), torch.as_tensor(data[f'{key}.{field}'])):
+                        raise ValueError(f'Unsynchronized {key}: {field}')
+                if bool(data.get(f'{key}.camera_valid', True)) != sample['query_camera_valid'][key]:
+                    raise ValueError(f'Camera validity disagrees with manifest: {key}')
+                if int(payload['original_frame_count']) != meta['end_frame']:
+                    raise ValueError('Cache and original episode length differ')
+                shape = (int(payload['latent_num_frames']), 14, 18, 48)
+                latent = payload['latent']
+                if ((payload['latent_height'], payload['latent_width']) != (14, 18)
+                        or latent.shape != (shape[0] * shape[1] * shape[2], shape[3])):
+                    raise ValueError(f'Expected robot latent [F*14*18, 48]: {key}')
+                if payload.get('camera') != key:
+                    raise ValueError(f'Camera name disagrees with payload: {key}')
         if sample and sample.get('target_text_emb_path'):
             # Inject before the native text dropout, which still runs exactly once.
             data[f'{self.used_video_keys[0]}.local_instruction_emb'] = self._load_instruction_embedding(sample['target_text_emb_path'])
         return data
+
+    def _cat_video_latents(self, data_dict):
+        item = super()._cat_video_latents(data_dict)
+        if not getattr(self.config, 'threeview_progress', False):
+            return item
+        head = self.used_video_keys[0]
+        payload = {field[len(head) + 1:]: value for field, value in data_dict.items()
+                   if field.startswith(head + '.')}
+        anchors, padding, valid, count = _validate_progress_timeline(payload, head)
+        cameras = torch.tensor([
+            bool(data_dict.get(f'{key}.camera_valid', True))
+            for key in self.used_video_keys
+        ], dtype=torch.bool)
+        frames, height, width, _ = item['latents'].shape
+        if (height, width) != (14, 54):
+            raise ValueError('Progress robot views must concatenate along width to 14x54')
+        camera_columns = cameras.repeat_interleave(18)
+        video_mask = valid[None, :, None, None] & camera_columns[None, None, None, :]
+        video_mask = video_mask.expand(1, frames, height, width).clone()
+        # Also sanitize placeholders before patch projection and loss computation.
+        item['latents'] = item['latents'].masked_fill(~video_mask[0, ..., None], 0)
+        item.update(
+            video_mask=video_mask,
+            camera_valid=cameras,
+            frame_padding_mask=padding,
+            latent_anchor_frame_ids=anchors,
+            original_frame_count=count,
+            progress=anchors.float() / (count - 1),
+            progress_mask=valid,
+        )
+        return item
 
     def __getitem__(self, idx):
         idx %= len(self.new_metas)
@@ -331,7 +479,9 @@ class ICLLeRobotLatentDataset(LatentLeRobotDataset):
         if not self.use_icl:
             return item
         human_latent_file = self._human_latent_file(sample)
-        icl_latents, icl_text_emb = self._load_human_latent(human_latent_file)
+        progress_mode = getattr(self.config, 'threeview_progress', False)
+        loaded_demo = self._load_human_latent(human_latent_file, return_metadata=progress_mode)
+        icl_latents, icl_text_emb = loaded_demo[:2]
         if sample.get('demo_text_emb_path'):
             icl_text_emb = self._load_instruction_embedding(sample['demo_text_emb_path'])
         item.update(
@@ -340,6 +490,20 @@ class ICLLeRobotLatentDataset(LatentLeRobotDataset):
             icl_sample_id=str(sample.get("sample_id", "")),
             icl_human_latent_path=str(human_latent_file),
         )
+        if progress_mode:
+            if icl_latents.shape[0] != 48 or tuple(icl_latents.shape[-2:]) != (20, 30):
+                raise ValueError('Expected full head demonstration latent [48, F, 20, 30]')
+            anchors, padding, valid, count = _validate_progress_timeline(
+                loaded_demo[2], str(human_latent_file))
+            item.update(
+                icl_latent_anchor_frame_ids=anchors,
+                icl_frame_padding_mask=padding,
+                icl_original_frame_count=count,
+                icl_video_mask=valid[None, :, None, None].expand(
+                    1, icl_latents.shape[1], 20, 30).clone(),
+            )
+            item['query_id'] = str(sample['query_id'])
+            item['demo_id'] = str(sample['demo_id'])
         return item
 
 

@@ -2,12 +2,12 @@
 # Invoke once per node. DLC supplies node-level WORLD_SIZE/RANK; torchrun
 # supplies process-level WORLD_SIZE/RANK/LOCAL_RANK to wan_va.train.
 set -euo pipefail
-cd /mnt/data/mxy/Zero-WAM
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
 export OMP_NUM_THREADS=${OMP_NUM_THREADS:-4}
 export TOKENIZERS_PARALLELISM=false
 export WANDB_PROJECT=${WANDB_PROJECT:-zero-wam-with-robot-demonstration}
 variant=icl
-if [[ ${1:-} == icl || ${1:-} == no_icl ]]; then
+if [[ ${1:-} == icl || ${1:-} == no_icl || ${1:-} == progress ]]; then
   variant=$1
   shift
 fi
@@ -65,8 +65,14 @@ run_name=${RUN_NAME:-robotwin_${variant}_$(date -u +%Y%m%d)_steps${num_steps}}
 output_root=${ZERO_WAM_RUNS_ROOT:-/mnt/oss_models/va_wam_icl/zero-wam/runs}
 icl_option=--use-icl
 if [[ "$variant" == no_icl ]]; then icl_option=--no-use-icl; fi
-launch+=(-m wan_va.train --config-name robotwin_robot_demo_train --datasets robotwin_robot_demo:1
-  --model-path /mnt/oss_models/va_wam_icl/zero-wam
+config_name=robotwin_robot_demo_train
+datasets=robotwin_robot_demo:1
+if [[ "$variant" == progress ]]; then
+  config_name=robotwin_progress_train
+  datasets=robotwin_progress:1.0
+fi
+launch+=(-m wan_va.train --config-name "$config_name" --datasets "$datasets"
+  --model-path "${MODEL_PATH:-/mnt/oss_models/va_wam_icl/zero-wam}"
   --save-root "$output_root/$run_name" --run-name "$run_name"
   --num-steps "$num_steps"
   --wandb-project "$WANDB_PROJECT"

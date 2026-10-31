@@ -53,6 +53,9 @@ from .dataset import (
 )
 from .mcp import shift_latents_for_mcp, validate_mcp_settings
 from .training_runtime import TrainingRuntime
+from .progress import (
+    masked_mean, prepare_progress, progress_flow_loss, materialize_gradient_norm,
+)
 import gc
 
 
@@ -70,7 +73,7 @@ _DATASET_PATH_OVERRIDES = (
 
 def _build_dataset_sources(config, args, rank, local_rank, world_size):
     entries = parse_dataset_mixture(
-        args.datasets,
+        args.datasets or getattr(config, 'default_dataset', 'robotwin:1.0'),
         available_names=TRAIN_DATASET_CONFIGS,
     )
     path_overrides = {
@@ -115,6 +118,10 @@ def _build_dataset_sources(config, args, rank, local_rank, world_size):
         sources.append(
             {'name': name, 'weight': weight, 'config': dataset_config}
         )
+    if getattr(config, 'enable_progress', False) and any(
+        not getattr(source['config'], 'threeview_progress', False) for source in sources
+    ):
+        raise ValueError('Progress training requires the prepared three-view progress dataset')
     return sources
 
 
@@ -170,11 +177,11 @@ class Trainer(TrainingRuntime):
         return str(transformer_path)
 
     def __init__(self, config):
+        output_dir = Path(config.save_root)
+        output_dir.mkdir(parents=True, exist_ok=True)
+        if not getattr(config, 'resume_from', '') and (output_dir / 'train_metrics.jsonl').exists():
+            raise FileExistsError('Run already has training metrics; choose a new save root or resume its checkpoint')
         if config.enable_wandb and config.rank == 0:
-            output_dir = Path(config.save_root)
-            output_dir.mkdir(parents=True, exist_ok=True)
-            if not getattr(config, 'resume_from', '') and (output_dir/'train_metrics.jsonl').exists():
-                raise FileExistsError('Run already has training metrics; choose a new run name or resume its checkpoint')
             api_key = os.environ.get('WANDB_API_KEY')
             if not api_key:
                 api_key = Path(config.wandb_api_key_file).read_text().strip()
@@ -210,6 +217,11 @@ class Trainer(TrainingRuntime):
         self.dtype = config.param_dtype
         self.patch_size = config.patch_size
         self.enable_mcp = getattr(config, 'enable_mcp', True)
+        self.enable_progress = bool(getattr(config, 'enable_progress', False))
+        if self.enable_progress and (self.enable_mcp or not config.use_icl or config.drop_icl):
+            raise ValueError('Progress training requires MCP disabled and the full demonstration on every sample')
+        if self.enable_progress and float(config.progress_loss_weight) <= 0:
+            raise ValueError('The progress experiment requires positive progress_loss_weight')
         if int(config.batch_size) != 1:
             raise ValueError(
                 "Zero-WAM ICL training requires batch_size=1 per rank"
@@ -242,6 +254,8 @@ class Trainer(TrainingRuntime):
             disable_mcp=not self.enable_mcp,
             icl_model=True,
             enable_mcp=self.enable_mcp,
+            enable_progress=self.enable_progress,
+            progress_init_seed=int(getattr(config, "seed", 42)),
             num_mcp_modules=config.num_mcp_modules,
             mcp_blocks_per_group=config.mcp_blocks_per_group,
             mcp_hidden_collect_layers=tuple(config.mcp_hidden_collect_layers),
@@ -403,6 +417,10 @@ class Trainer(TrainingRuntime):
         self.train_scheduler_latent.set_timesteps(1000, training=True)
         self.train_scheduler_action = FlowMatchScheduler(shift=self.config.action_snr_shift, sigma_min=0.0, extra_one_step=True)
         self.train_scheduler_action.set_timesteps(1000, training=True)
+        self.train_scheduler_progress = None
+        if self.enable_progress:
+            self.train_scheduler_progress = FlowMatchScheduler(shift=config.progress_snr_shift, sigma_min=0.0, extra_one_step=True)
+            self.train_scheduler_progress.set_timesteps(1000, training=True)
         self.train_scheduler_mcp = None
         if self.enable_mcp:
             self.train_scheduler_mcp = FlowMatchScheduler(
@@ -516,7 +534,7 @@ class Trainer(TrainingRuntime):
         latent_dict = self._add_noise(
             latent=batch_dict['latents'], 
             train_scheduler=self.train_scheduler_latent, 
-            action_mask=None, 
+            action_mask=batch_dict.get('video_mask'),
             action_mode=False,
             noisy_cond_prob=float(self.config.noisy_img_prob),
             noisy_cond_min_timestep_bd=float(
@@ -528,11 +546,16 @@ class Trainer(TrainingRuntime):
         action_dict = self._add_noise(
             latent=batch_dict['actions'], 
             train_scheduler=self.train_scheduler_action, 
-            action_mask=None,
+            action_mask=batch_dict['actions_mask'] if getattr(self, 'enable_progress', False) else None,
             action_mode=True,
             noisy_cond_prob=0.0)
 
         action_dict['actions_mask'] = batch_dict['actions_mask']
+        if 'video_mask' in batch_dict:
+            latent_dict['video_mask'] = batch_dict['video_mask']
+            latent_dict['loss_mask'] = batch_dict['video_mask'].clone()
+            # Frame zero is already observed at the first control boundary.
+            latent_dict['loss_mask'][:, :, 0] = False
 
         sampled_icl = torch.rand(1).item() >= float(self.config.drop_icl)
         use_icl = bool(getattr(self.config, 'use_icl', True)) and sampled_icl
@@ -560,6 +583,8 @@ class Trainer(TrainingRuntime):
                 ),
                 'grid_id': icl_grid_id[None].repeat(batch_size, 1, 1),
             }
+            if 'icl_video_mask' in batch_dict:
+                icl_latent_dict['video_mask'] = batch_dict['icl_video_mask']
             icl_text_emb = batch_dict['icl_text_emb']
             text_parts.append(icl_text_emb)
             encoder_seq_parts.append(
@@ -585,6 +610,10 @@ class Trainer(TrainingRuntime):
             'max_frame_chunk_size': int(self.config.max_frame_chunk_size),
             'window_size': window_size,
         }
+        if getattr(self, 'enable_progress', False):
+            input_dict['progress_dict'] = prepare_progress(
+                batch_dict, chunk_size, self.train_scheduler_progress,
+                float(self.config.progress_condition_noise_std))
         if self.enable_mcp:
             mcp_latent_dicts = []
             for module_index in range(self.config.num_mcp_modules):
@@ -622,7 +651,13 @@ class Trainer(TrainingRuntime):
         input_dict,
         pred
     ):
-        if self.enable_mcp:
+        if getattr(self, 'enable_progress', False):
+            latent_pred, action_pred, progress_pred = pred
+            mcp_pred_list = []
+            self.progress_loss, self.progress_denoising_mae = progress_flow_loss(progress_pred, input_dict['progress_dict'])
+            self.progress_loss = self.progress_loss / self.gradient_accumulation_steps
+            self.progress_denoising_mae = self.progress_denoising_mae.detach() / self.gradient_accumulation_steps
+        elif self.enable_mcp:
             latent_pred, action_pred, mcp_pred_list = pred
         else:
             latent_pred, action_pred = pred
@@ -647,9 +682,11 @@ class Trainer(TrainingRuntime):
             input_dict['latent_dict']['targets'].float().detach(),
             reduction='none',
         )
-        latent_loss = _safe_mean(
-            latent_loss * latent_loss_weight[:, None, :, None, None]
-        )
+        latent_loss = latent_loss * latent_loss_weight[:, None, :, None, None]
+        if 'loss_mask' in input_dict['latent_dict']:
+            latent_loss = masked_mean(latent_loss, input_dict['latent_dict']['loss_mask'])
+        else:
+            latent_loss = _safe_mean(latent_loss)
 
         action_loss_weight = self.train_scheduler_action.training_weight(
             input_dict['action_dict']['timesteps'].flatten()
@@ -661,11 +698,11 @@ class Trainer(TrainingRuntime):
             input_dict['action_dict']['targets'].float().detach(),
             reduction='none',
         )
-        action_loss = _safe_mean(
-            action_loss
-            * action_loss_weight[:, None, :, None, None]
-            * input_dict['action_dict']['actions_mask'].float()
-        )
+        action_loss = action_loss * action_loss_weight[:, None, :, None, None]
+        if getattr(self, 'enable_progress', False):
+            action_loss = masked_mean(action_loss, input_dict['action_dict']['actions_mask'])
+        else:
+            action_loss = _safe_mean(action_loss * input_dict['action_dict']['actions_mask'].float())
 
         mcp_losses = []
         for mcp_pred, mcp_latent_dict in zip(
@@ -723,7 +760,9 @@ class Trainer(TrainingRuntime):
             for weight, depth_loss in zip(
                 self.config.mcp_loss_weights, mcp_losses)
         ) if mcp_losses else latent_loss.new_zeros(())
-        loss = latent_loss + action_loss + mcp_loss
+        progress_loss = self.progress_loss if self.enable_progress else latent_loss.new_zeros(())
+        progress_mae = self.progress_denoising_mae if self.enable_progress else latent_loss.new_zeros(())
+        loss = latent_loss + action_loss + mcp_loss + float(getattr(self.config, 'progress_loss_weight', 0.0)) * progress_loss
 
         loss.backward()
 
@@ -732,6 +771,8 @@ class Trainer(TrainingRuntime):
             'action_loss': action_loss.detach(),
             'mcp_losses': [depth_loss.detach() for depth_loss in mcp_losses],
             'mcp_loss': mcp_loss.detach(),
+            'progress_loss': progress_loss.detach(),
+            'progress_denoising_mae': progress_mae.detach(),
         }
         
         # Only update weights after accumulating gradients
@@ -739,6 +780,7 @@ class Trainer(TrainingRuntime):
             max_norm = float(self.config.max_norm)
             total_norm = torch.nn.utils.clip_grad_norm_(
                 self.transformer.parameters(), max_norm)
+            total_norm = materialize_gradient_norm(total_norm)
             skip_threshold = (
                 float(self.config.skip_step_grad_norm_multiplier) * max_norm
             )
@@ -791,6 +833,8 @@ class Trainer(TrainingRuntime):
             [] for _ in range(self.config.num_mcp_modules)
         ] if self.enable_mcp else []
         accumulated_mcp_total_losses = []
+        accumulated_progress_losses = []
+        accumulated_progress_maes = []
         step_in_accumulation = 0
 
         while self.step < self.config.num_steps:
@@ -806,10 +850,17 @@ class Trainer(TrainingRuntime):
             for depth, mcp_loss in enumerate(losses['mcp_losses']):
                 accumulated_mcp_losses[depth].append(mcp_loss)
             accumulated_mcp_total_losses.append(losses['mcp_loss'])
+            accumulated_progress_losses.append(losses['progress_loss'])
+            accumulated_progress_maes.append(losses['progress_denoising_mae'])
             step_in_accumulation += 1
 
             # Log and checkpoint when optimizer steps
             if losses['should_log']:
+                next_step = self.step + 1
+                wandb_log_due = (
+                    next_step % int(getattr(self.config, 'wandb_log_interval', 1)) == 0
+                    or next_step == self.config.num_steps
+                )
                 lr = self.lr_scheduler.get_last_lr()[0]
 
                 # Average accumulated losses
@@ -824,6 +875,11 @@ class Trainer(TrainingRuntime):
                 mcp_total_loss_show = dist_mean(
                     torch.stack(accumulated_mcp_total_losses).sum()
                 ).detach().cpu().item()
+
+                progress_loss_show = dist_mean(torch.stack(accumulated_progress_losses).sum()).item()
+                progress_mae_show = dist_mean(torch.stack(accumulated_progress_maes).sum()).item()
+                accumulated_progress_losses = []
+                accumulated_progress_maes = []
 
                 # Clear accumulated losses
                 accumulated_latent_losses = []
@@ -853,8 +909,10 @@ class Trainer(TrainingRuntime):
                         postfix['optimizer_step'] = 'skipped'
                     if self.enable_mcp:
                         postfix['mcp_loss'] = f'{mcp_total_loss_show:.4f}'
+                    if self.enable_progress:
+                        postfix['progress_loss'] = f'{progress_loss_show:.4f}'
                     progress_bar.set_postfix(postfix)
-                    if self.config.enable_wandb:
+                    if self.config.enable_wandb and wandb_log_due:
                         log_values = {
                             'loss_metrics/global_avg_video_loss': latent_loss_show,
                             'loss_metrics/global_avg_action_loss': action_loss_show,
@@ -871,18 +929,23 @@ class Trainer(TrainingRuntime):
                                 log_values[
                                     f'loss_metrics/mcp_depth_{depth + 1}'] = (
                                         mcp_loss_show)
+                        if self.enable_progress:
+                            log_values['loss_metrics/progress_flow_loss'] = progress_loss_show
+                            log_values['loss_metrics/progress_denoising_mae'] = progress_mae_show
                         log_values['optimizer_step_skipped'] = int(losses['optimizer_step_skipped'])
                         self.wandb.log(log_values, step=self.step + 1, commit=False)
                 
                 if self.config.rank == 0:
                     with (Path(self.config.save_root) / 'train_metrics.jsonl').open('a') as handle:
-                        handle.write(json.dumps({'step':self.step + 1, 'video_loss':latent_loss_show, 'action_loss':action_loss_show, 'mcp_loss':mcp_total_loss_show, 'mcp_losses':mcp_loss_shows, 'grad_norm':float(losses['total_norm'].item()), 'optimizer_step_skipped':losses['optimizer_step_skipped'], 'learning_rate':lr, 'last_microbatch_seconds':time.monotonic()-step_started, 'peak_memory_gib':torch.cuda.max_memory_allocated()/2**30}) + '\n')
+                        handle.write(json.dumps({'step':self.step + 1, 'video_loss':latent_loss_show, 'action_loss':action_loss_show, 'mcp_loss':mcp_total_loss_show, 'mcp_losses':mcp_loss_shows, **({'progress_flow_loss':progress_loss_show, 'progress_denoising_mae':progress_mae_show} if self.enable_progress else {}), 'grad_norm':float(losses['total_norm'].item()), 'optimizer_step_skipped':losses['optimizer_step_skipped'], 'learning_rate':lr, 'last_microbatch_seconds':time.monotonic()-step_started, 'peak_memory_gib':torch.cuda.max_memory_allocated()/2**30}) + '\n')
                 self.step += 1
                 
                 interval = int(getattr(self.config, 'validation_interval', 0))
-                if interval and self.step % interval == 0:
+                validation_due = bool(interval and self.step % interval == 0)
+                if validation_due:
                     self.validate()
-                if self.config.rank == 0 and self.config.enable_wandb:
+                if (self.config.rank == 0 and self.config.enable_wandb
+                        and (wandb_log_due or validation_due)):
                     self.wandb.log({}, step=self.step, commit=True)
                 if self.step % self.config.save_interval == 0:
                     if self.config.rank == 0:
@@ -903,6 +966,10 @@ def run(args):
     config = deepcopy(VA_CONFIGS[args.config_name])
 
     overrides = {
+        'progress_loss_weight': getattr(args, 'progress_loss_weight', None),
+        'progress_condition_noise_std': getattr(args, 'progress_condition_noise_std', None),
+        'train_sample_limit': getattr(args, 'train_sample_limit', None),
+        'train_sample_id': getattr(args, 'train_sample_id', None),
         'model_path': args.model_path,
         'resume_from': args.resume_from,
         'validation_interval': args.validation_interval,
@@ -917,6 +984,7 @@ def run(args):
         'gradient_accumulation_steps': args.gradient_accumulation_steps,
         'num_steps': args.num_steps,
         'save_interval': args.save_interval,
+        'wandb_log_interval': getattr(args, 'wandb_log_interval', None),
         'save_root': args.save_root,
         'use_icl': args.use_icl,
         'seed': args.seed,
@@ -934,6 +1002,8 @@ def run(args):
         task = 'robotwin_icl' if getattr(config, 'use_icl', True) else 'robotwin_no_icl'
         config.run_name = task + '_' + datetime.now(timezone.utc).strftime('%Y%m%d')
 
+    if getattr(args, 'enable_wandb', False):
+        config.enable_wandb = True
     if args.disable_wandb:
         config.enable_wandb = False
 
@@ -943,6 +1013,7 @@ def run(args):
     config.rank = rank
     config.local_rank = local_rank
     config.world_size = world_size
+    args.datasets = args.datasets or getattr(config, 'default_dataset', 'robotwin:1.0')
     config.datasets = args.datasets
     config.dataset_sources = _build_dataset_sources(
         config,
@@ -981,7 +1052,7 @@ def main():
     parser.add_argument(
         "--datasets",
         type=str,
-        default="robotwin:1.0",
+        default=None,
         help=(
             "Comma-separated dataset sampling weights, for example "
             "agibot:0.5,robotwin:0.1"
@@ -1014,7 +1085,12 @@ def main():
         default=None,
         help="Path to the empty-text embedding bundled with Zero-WAM",
     )
-    parser.add_argument(
+    wandb_options = parser.add_mutually_exclusive_group()
+    wandb_options.add_argument(
+        "--enable-wandb", action="store_true",
+        help="Enable Weights & Biases logging (otherwise use the config default)",
+    )
+    wandb_options.add_argument(
         "--disable-wandb",
         action="store_true",
         help="Disable Weights & Biases logging",
@@ -1034,11 +1110,22 @@ def main():
         "--gradient-accumulation-steps", type=int, default=None)
     parser.add_argument("--num-steps", type=int, default=None)
     parser.add_argument("--save-interval", type=int, default=None)
+    parser.add_argument(
+        "--wandb-log-interval", type=int, default=None,
+        help="Log training metrics to W&B every N optimizer steps and at the final step "
+             "(default: 1); local JSONL logs still include every step",
+    )
 
+    parser.add_argument('--progress-loss-weight', type=float, default=None)
+    parser.add_argument('--progress-condition-noise-std', type=float, default=None)
+    parser.add_argument('--train-sample-limit', type=int, default=None)
+    parser.add_argument('--train-sample-id', default=None)
     parser.add_argument('--resume-from', default=None)
     parser.add_argument('--validation-interval', type=int, default=None)
     parser.add_argument('--validation-max-batches', type=int, default=None)
     args = parser.parse_args()
+    if args.wandb_log_interval is not None and args.wandb_log_interval < 1:
+        parser.error('--wandb-log-interval must be a positive integer')
     run(args)
 
 
