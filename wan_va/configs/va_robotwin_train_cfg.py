@@ -1,33 +1,33 @@
 # Copyright 2024-2025 The Robbyant Team Authors. All rights reserved.
-from easydict import EasyDict
-from .zerowam_train_config import zerowam_train_cfg
-from .va_robotwin_cfg import va_robotwin_cfg
+from copy import deepcopy
 import os
 from pathlib import Path
+
+from easydict import EasyDict
+
+from .va_robotwin_cfg import va_robotwin_cfg
+from .zerowam_train_config import zerowam_train_cfg
 
 va_robotwin_train_cfg = EasyDict(__name__='Config: VA robotwin train')
 va_robotwin_train_cfg.update(va_robotwin_cfg)
 va_robotwin_train_cfg.update(zerowam_train_cfg)
 
-_repo_root = Path(__file__).resolve().parents[2]
-_human_gen_root = _repo_root / 'data' / 'HumanGen'
-va_robotwin_train_cfg.model_path = os.environ.get(
-    'MODEL_PATH', '/path/to/zero-wam-pretrain'
-)
-va_robotwin_train_cfg.dataset_path = str(_human_gen_root / 'robotwin_data')
-va_robotwin_train_cfg.action_stats_path = str(
-    Path(va_robotwin_train_cfg.dataset_path) / 'meta' / 'action_stats.json'
-)
-va_robotwin_train_cfg.load_robotwin_stats_from_dataset = True
-va_robotwin_train_cfg.icl_manifest_path = str(
-    _human_gen_root / 'icl_configs' / 'ICL_config_robotwin.json'
-)
-va_robotwin_train_cfg.human_latent_path = str(
-    _human_gen_root / 'human_latents' / 'robotwin'
-)
+cfg = va_robotwin_train_cfg
+root = Path('/mnt/oss_models/va_wam_icl/zero-wam')
+cfg.model_path = os.environ.get('MODEL_PATH', str(root))
+cfg.default_dataset = 'robotwin:1.0'
+cfg.dataset_path = '/mnt/oss_models/va_wam_icl/downloads/robotwin-clean-and-aug-lerobot-datasets/lerobot_robotwin_eef_clean_50'
+cfg.robot_latent_path = str(root / 'robotwin_latents/robotwin_clean')
+cfg.human_latent_path = ''
+cfg.icl_manifest_path = str(Path(cfg.robot_latent_path) / 'training/train.json')
+cfg.validation_manifest_path = str(Path(cfg.robot_latent_path) / 'training/validation.json')
+cfg.strict_manifest = True
+cfg.load_robotwin_stats_from_dataset = False
+cfg.action_stats_path = va_robotwin_cfg.action_stats_path
+cfg.norm_stat = deepcopy(va_robotwin_cfg.norm_stat)
 # Keep the seven zero-shot evaluation tasks out of every Robotwin training run.
 # Released task directories may append a dataset variant after a hyphen.
-va_robotwin_train_cfg.excluded_task_names = [
+cfg.excluded_task_names = [
     'place_object_scale',
     'stamp_seal',
     'open_microwave',
@@ -36,26 +36,42 @@ va_robotwin_train_cfg.excluded_task_names = [
     'place_empty_cup',
     'stack_blocks_three',
 ]
-va_robotwin_train_cfg.expected_num_train_tasks = 43
-va_robotwin_train_cfg.empty_emb_path = va_robotwin_cfg.empty_text_emb_path
-va_robotwin_train_cfg.save_root = os.environ.get(
-    'ZERO_WAM_SAVE_ROOT', '/path/to/your/output'
-)
-va_robotwin_train_cfg.enable_wandb = False
-va_robotwin_train_cfg.init_worker = 1
-va_robotwin_train_cfg.load_worker = 16
-va_robotwin_train_cfg.save_interval = 1000
-va_robotwin_train_cfg.gc_interval = 50
-va_robotwin_train_cfg.cfg_prob = va_robotwin_train_cfg.droptext_target
+cfg.expected_num_train_tasks = 43
+cfg.empty_emb_path = va_robotwin_cfg.empty_text_emb_path
+cfg.save_root = os.environ.get('ZERO_WAM_SAVE_ROOT', str(root / 'runs/robotwin_train'))
 
-# Training parameters
-va_robotwin_train_cfg.learning_rate = 1e-4
-va_robotwin_train_cfg.beta1 = 0.9
-va_robotwin_train_cfg.beta2 = 0.95
-va_robotwin_train_cfg.weight_decay = 0.01
-va_robotwin_train_cfg.warmup_steps = 200
-va_robotwin_train_cfg.max_norm = 1.0
-va_robotwin_train_cfg.skip_step_grad_norm_multiplier = 20.0
-va_robotwin_train_cfg.batch_size = 1 
-va_robotwin_train_cfg.gradient_accumulation_steps = 1
-va_robotwin_train_cfg.num_steps = 50000 
+# Base no-ICL condition (enable_mcp=True is inherited from zerowam_train_cfg).
+cfg.use_icl = False
+cfg.drop_icl = 1.0
+cfg.cfg_prob = cfg.droptext_target
+
+# Runtime & logging
+cfg.init_worker = 1
+cfg.load_worker = 4
+cfg.save_interval = 1000
+cfg.gc_interval = 50
+cfg.validation_interval = 500
+cfg.validation_max_batches = 0  # all 215 held-out episodes, excluding sampler padding
+cfg.validation_seed = 1729
+cfg.export_transformer = True
+cfg.save_final = True
+cfg.seed = 42
+cfg.enable_wandb = False
+cfg.wandb_project = 'zero-wam-with-robot-demonstration'
+cfg.wandb_api_key_file = '/mnt/workspace/mxy/secrets/wandb_api_key'
+# Only synchronize gradients on the final microbatch of each accumulation window.
+cfg.sync_each_microbatch = False
+# Keep optimizer moments on GPU when sharded across multi-GPU runs.
+cfg.offload_optimizer_state = False
+
+# Optimizer & schedule
+cfg.learning_rate = 1e-5
+cfg.beta1 = 0.9
+cfg.beta2 = 0.95
+cfg.weight_decay = 0.01
+cfg.warmup_steps = 200
+cfg.max_norm = 1.0
+cfg.skip_step_grad_norm_multiplier = 20.0
+cfg.batch_size = 1
+cfg.gradient_accumulation_steps = 4
+cfg.num_steps = 5000

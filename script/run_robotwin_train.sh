@@ -2,14 +2,23 @@
 # Invoke once per node. DLC supplies node-level WORLD_SIZE/RANK; torchrun
 # supplies process-level WORLD_SIZE/RANK/LOCAL_RANK to wan_va.train.
 set -euo pipefail
-cd /mnt/data/mxy/Zero-WAM
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 export OMP_NUM_THREADS=${OMP_NUM_THREADS:-4}
 export TOKENIZERS_PARALLELISM=false
+export PYTORCH_CUDA_ALLOC_CONF=${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}
 export WANDB_PROJECT=${WANDB_PROJECT:-zero-wam-with-robot-demonstration}
 variant=icl
-if [[ ${1:-} == icl || ${1:-} == no_icl ]]; then
-  variant=$1
-  shift
+if [[ $# -gt 0 && ${1} != -* ]]; then
+  case "$1" in
+    icl|no_icl)
+      variant=$1
+      shift
+      ;;
+    *)
+      echo "Unknown variant '$1'; expected one of: no_icl, icl." >&2
+      exit 2
+      ;;
+  esac
 fi
 mode=auto
 dry_run=0
@@ -57,16 +66,36 @@ if [[ "$mode" == dlc ]]; then
   launch+=(--nnodes="$WORLD_SIZE" --node_rank="$RANK" --master_addr="$MASTER_ADDR" --master_port="$MASTER_PORT")
 else
   launch+=(--standalone)
+  if [[ "$variant" == icl && "$nproc" == 2 ]]; then
+    export ROBOTWIN_OPT_RESIDENT_MOMENT_GIB=${ROBOTWIN_OPT_RESIDENT_MOMENT_GIB:-auto}
+  fi
+  # A full FSDP checkpoint and a BF16 export share the local host's RAM.
+  export ROBOTWIN_TRIM_CHECKPOINT_MEMORY=${ROBOTWIN_TRIM_CHECKPOINT_MEMORY:-1}
+  if [[ "$ROBOTWIN_TRIM_CHECKPOINT_MEMORY" == 1 ]]; then
+    export MALLOC_ARENA_MAX=${MALLOC_ARENA_MAX:-2}
+    export MALLOC_MMAP_THRESHOLD_=${MALLOC_MMAP_THRESHOLD_:-131072}
+    export MALLOC_TRIM_THRESHOLD_=${MALLOC_TRIM_THRESHOLD_:-131072}
+  fi
 fi
 # Prevent node-level DLC variables from leaking into the process-level trainer.
 unset RANK WORLD_SIZE LOCAL_WORLD_SIZE
 run_name=${RUN_NAME:-robotwin_${variant}_$(date -u +%Y%m%d)_steps${num_steps}}
 [[ "$run_name" =~ ^[A-Za-z0-9_-]+$ ]] || { echo 'RUN_NAME must contain only letters, digits, underscores or hyphens.' >&2; exit 2; }
 output_root=${ZERO_WAM_RUNS_ROOT:-/mnt/oss_models/va_wam_icl/zero-wam/runs}
-icl_option=--use-icl
-if [[ "$variant" == no_icl ]]; then icl_option=--no-use-icl; fi
-launch+=(-m wan_va.train --config-name robotwin_robot_demo_train --datasets robotwin_robot_demo:1
-  --model-path /mnt/oss_models/va_wam_icl/zero-wam
+case "$variant" in
+  no_icl)
+    config_name=robotwin_train
+    datasets=robotwin:1.0
+    icl_option=--no-use-icl
+    ;;
+  icl)
+    config_name=robotwin_icl_train
+    datasets=robotwin_icl:1.0
+    icl_option=--use-icl
+    ;;
+esac
+launch+=(-m wan_va.train --config-name "$config_name" --datasets "$datasets"
+  --model-path "${MODEL_PATH:-/mnt/oss_models/va_wam_icl/zero-wam}"
   --save-root "$output_root/$run_name" --run-name "$run_name"
   --num-steps "$num_steps"
   --wandb-project "$WANDB_PROJECT"

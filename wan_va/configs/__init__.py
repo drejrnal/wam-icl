@@ -4,6 +4,7 @@ from .va_robotwin_cfg import va_robotwin_cfg
 from .va_franka_i2va import va_franka_i2va_cfg
 from .va_robotwin_i2va import va_robotwin_i2va_cfg
 from .va_robotwin_train_cfg import va_robotwin_train_cfg
+from .va_robotwin_icl_train_cfg import va_robotwin_icl_train_cfg
 from .va_agibot_train_cfg import va_agibot_train_cfg
 from .va_robocoin_train_cfg import va_robocoin_train_cfg
 from .va_robomind_train_cfg import va_robomind_train_cfg
@@ -12,15 +13,13 @@ from .va_oxe_train_cfg import va_oxe_train_cfg
 from .va_demo_cfg import va_demo_cfg
 from .va_demo_i2va import va_demo_i2va_cfg
 
-from .va_robotwin_robot_demo_train_cfg import va_robotwin_robot_demo_train_cfg
-
 VA_CONFIGS = {
-    'robotwin_robot_demo_train': va_robotwin_robot_demo_train_cfg,
+    'robotwin_train': va_robotwin_train_cfg,
+    'robotwin_icl_train': va_robotwin_icl_train_cfg,
     'robotwin': va_robotwin_cfg,
     'franka': va_franka_cfg,
     'robotwin_i2va': va_robotwin_i2va_cfg,
     'franka_i2va': va_franka_i2va_cfg,
-    'robotwin_train': va_robotwin_train_cfg,
     'agibot_train': va_agibot_train_cfg,
     'robocoin_train': va_robocoin_train_cfg,
     'robomind_train': va_robomind_train_cfg,
@@ -31,8 +30,8 @@ VA_CONFIGS = {
 }
 
 TRAIN_DATASET_CONFIGS = {
-    'robotwin_robot_demo': va_robotwin_robot_demo_train_cfg,
     'robotwin': va_robotwin_train_cfg,
+    'robotwin_icl': va_robotwin_icl_train_cfg,
     'agibot': va_agibot_train_cfg,
     'robocoin': va_robocoin_train_cfg,
     'robomind': va_robomind_train_cfg,

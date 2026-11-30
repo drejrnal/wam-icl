@@ -22,7 +22,6 @@ outputs/
 train_out/
 checkpoints/
 artifacts/
-docs/
 data/
 
 *.pt

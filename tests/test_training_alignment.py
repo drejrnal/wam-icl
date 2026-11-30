@@ -3,6 +3,8 @@ from types import SimpleNamespace
 import torch
 
 import wan_va.train as train_module
+from wan_va.configs import TRAIN_DATASET_CONFIGS, VA_CONFIGS
+from wan_va.configs.va_robotwin_icl_train_cfg import va_robotwin_icl_train_cfg
 from wan_va.configs.va_robotwin_train_cfg import va_robotwin_train_cfg
 from wan_va.train import Trainer
 
@@ -116,13 +118,36 @@ def test_action_noise_input_is_not_zeroed_by_loss_mask(monkeypatch):
 
 
 def test_robotwin_posttraining_defaults_are_stable():
-    assert va_robotwin_train_cfg.model_path.endswith('zero-wam-pretrain')
-    assert va_robotwin_train_cfg.noisy_img_prob == 0.5
-    assert va_robotwin_train_cfg.noisy_cond_min_timestep_bd == 0.0
-    assert va_robotwin_train_cfg.video_loss_reweight is True
-    assert va_robotwin_train_cfg.action_loss_reweight is False
-    assert va_robotwin_train_cfg.learning_rate == 1e-4
-    assert va_robotwin_train_cfg.weight_decay == 0.01
-    assert va_robotwin_train_cfg.warmup_steps == 200
-    assert va_robotwin_train_cfg.max_norm == 1.0
-    assert va_robotwin_train_cfg.skip_step_grad_norm_multiplier == 20.0
+    assert VA_CONFIGS['robotwin_train'] is va_robotwin_train_cfg
+    assert VA_CONFIGS['robotwin_icl_train'] is va_robotwin_icl_train_cfg
+    assert TRAIN_DATASET_CONFIGS['robotwin'] is va_robotwin_train_cfg
+    assert TRAIN_DATASET_CONFIGS['robotwin_icl'] is va_robotwin_icl_train_cfg
+    assert 'robotwin_robot_demo_train' not in VA_CONFIGS
+    assert 'robotwin_robot_demo' not in TRAIN_DATASET_CONFIGS
+
+    for cfg in (va_robotwin_train_cfg, va_robotwin_icl_train_cfg):
+        assert cfg.enable_mcp is True
+        assert 'enable_progress' not in cfg
+        assert cfg.noisy_img_prob == 0.5
+        assert cfg.noisy_cond_min_timestep_bd == 0.0
+        assert cfg.video_loss_reweight is True
+        assert cfg.action_loss_reweight is False
+        assert cfg.learning_rate == 1e-5
+        assert cfg.gradient_accumulation_steps == 4
+        assert cfg.weight_decay == 0.01
+        assert cfg.warmup_steps == 200
+        assert cfg.max_norm == 1.0
+        assert cfg.skip_step_grad_norm_multiplier == 20.0
+        assert cfg.load_worker == 4
+        assert cfg.sync_each_microbatch is False
+        assert cfg.offload_optimizer_state is False
+
+    assert va_robotwin_train_cfg.use_icl is False
+    assert va_robotwin_train_cfg.drop_icl == 1.0
+    assert va_robotwin_train_cfg.human_latent_path == ''
+    assert va_robotwin_train_cfg.default_dataset == 'robotwin:1.0'
+
+    assert va_robotwin_icl_train_cfg.use_icl is True
+    assert va_robotwin_icl_train_cfg.drop_icl == 0.1
+    assert va_robotwin_icl_train_cfg.human_latent_path.endswith('robotwin_demo/icl_demo_train')
+    assert va_robotwin_icl_train_cfg.default_dataset == 'robotwin_icl:1.0'

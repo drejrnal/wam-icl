@@ -903,6 +903,8 @@ def run(args):
     config = deepcopy(VA_CONFIGS[args.config_name])
 
     overrides = {
+        'enable_mcp': getattr(args, 'enable_mcp', None),
+        'offload_optimizer_state': getattr(args, 'offload_optimizer_state', None),
         'model_path': args.model_path,
         'resume_from': args.resume_from,
         'validation_interval': args.validation_interval,
@@ -934,6 +936,8 @@ def run(args):
         task = 'robotwin_icl' if getattr(config, 'use_icl', True) else 'robotwin_no_icl'
         config.run_name = task + '_' + datetime.now(timezone.utc).strftime('%Y%m%d')
 
+    if getattr(args, 'enable_wandb', False):
+        config.enable_wandb = True
     if args.disable_wandb:
         config.enable_wandb = False
 
@@ -943,6 +947,7 @@ def run(args):
     config.rank = rank
     config.local_rank = local_rank
     config.world_size = world_size
+    args.datasets = args.datasets or getattr(config, 'default_dataset', 'robotwin:1.0')
     config.datasets = args.datasets
     config.dataset_sources = _build_dataset_sources(
         config,
@@ -981,7 +986,7 @@ def main():
     parser.add_argument(
         "--datasets",
         type=str,
-        default="robotwin:1.0",
+        default=None,
         help=(
             "Comma-separated dataset sampling weights, for example "
             "agibot:0.5,robotwin:0.1"
@@ -1014,7 +1019,13 @@ def main():
         default=None,
         help="Path to the empty-text embedding bundled with Zero-WAM",
     )
-    parser.add_argument(
+    wandb_options = parser.add_mutually_exclusive_group()
+    wandb_options.add_argument(
+        "--enable-wandb",
+        action="store_true",
+        help="Enable Weights & Biases logging (otherwise use the config default)",
+    )
+    wandb_options.add_argument(
         "--disable-wandb",
         action="store_true",
         help="Disable Weights & Biases logging",
@@ -1023,6 +1034,8 @@ def main():
     parser.add_argument("--droptext-target", type=float, default=None)
     parser.add_argument("--drop-icl", type=float, default=None)
     parser.add_argument('--use-icl', action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument('--enable-mcp', action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument('--offload-optimizer-state', action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument('--seed', type=int, default=None)
     parser.add_argument('--run-name', default=None)
     parser.add_argument('--wandb-project', default=None)

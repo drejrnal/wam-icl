@@ -176,7 +176,7 @@ class ICLLeRobotLatentDataset(LatentLeRobotDataset):
         self._icl_exact_index, self._icl_episode_index = load_icl_manifest(
             config.icl_manifest_path
         )
-        self.human_latent_path = Path(config.human_latent_path)
+        self.human_latent_path = Path(getattr(config, 'human_latent_path', ''))
         self.use_icl = bool(getattr(config, 'use_icl', True))
         self.strict_manifest = bool(getattr(config, 'strict_manifest', False))
         super().__init__(repo_id=repo_id, config=config, latent_root=latent_root)

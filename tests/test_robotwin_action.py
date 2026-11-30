@@ -28,11 +28,9 @@ def test_robotwin_stats_are_loaded_from_release_asset():
     assert va_robotwin_cfg.norm_stat["q99"][28:] == [1.0, 1.0]
 
 
-def test_robotwin_training_uses_dataset_stats_path():
-    expected = Path(va_robotwin_train_cfg.dataset_path) / "meta" / "action_stats.json"
-
-    assert Path(va_robotwin_train_cfg.action_stats_path) == expected
-    assert va_robotwin_train_cfg.load_robotwin_stats_from_dataset is True
+def test_robotwin_training_uses_release_stats_path():
+    assert Path(va_robotwin_train_cfg.action_stats_path) == Path(va_robotwin_cfg.action_stats_path)
+    assert va_robotwin_train_cfg.load_robotwin_stats_from_dataset is False
     assert Path(va_robotwin_cfg.action_stats_path).name == "robotwin_icl.json"
 
 

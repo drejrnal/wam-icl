@@ -140,7 +140,7 @@ MCP 汇集主干第 `[3,11,19,29]` 层的特征（从 0 编号），预测偏移
 
 共同设置为 AdamW、学习率 `1e-5`、`β=(0.9,0.95)`、权重衰减 `0.01`、预热 200 步和梯度范数裁剪 1.0。采用 BF16 与 FSDP，每进程微批量 1、梯度累积 4；训练种子为 42，query 文本 dropout 为 40%。训练块长在 1–4 中采样，事件窗口在 4–64 中采样，每 500 步验证、每 1,000 步保存。
 
-验证覆盖全部 215 条 query，排除分布式补齐样本，固定块长 2、窗口 64 和每样本噪声种子，关闭文本及示范的随机 dropout；无 ICL 组仍不提供示范。具体参数见[机器人示范训练配置](wan_va/configs/va_robotwin_robot_demo_train_cfg.py)和[联合训练设置](wan_va/configs/zerowam_train_config.py)。
+验证覆盖全部 215 条 query，排除分布式补齐样本，固定块长 2、窗口 64 和每样本噪声种子，关闭文本及示范的随机 dropout；无 ICL 组仍不提供示范。具体参数见[基础训练配置](wan_va/configs/va_robotwin_train_cfg.py)、[ICL 训练配置](wan_va/configs/va_robotwin_icl_train_cfg.py)和[联合训练设置](wan_va/configs/zerowam_train_config.py)。
 
 ### 已记录的阶段结果
 
@@ -163,7 +163,7 @@ ICL 的动作损失略低、视频损失略高。这些是单个训练种子下�
 
 模型侧依赖和 RoboTwin 仿真环境见 [INSTALL.md](INSTALL.md)。模型服务与仿真客户端可以使用不同 Python 环境，客户端通过 `SERVER_HOST` 和 `PORT` 连接服务器。
 
-数据准备与训练启动脚本针对当前部署环境编写，包含固定的仓库、数据和模型绝对路径。迁移到新机器时，应先检查 `script/run_robotwin_*.sh` 和 `wan_va/configs/va_robotwin_robot_demo_train_cfg.py` 中的路径；下列训练示例也不等同于上文 32 进程的历史实验。
+数据准备与训练启动脚本针对当前部署环境编写，包含固定的仓库、数据和模型绝对路径。迁移到新机器时，应先检查 `script/run_robotwin_*.sh` 和 `wan_va/configs/va_robotwin_train_cfg.py`、`wan_va/configs/va_robotwin_icl_train_cfg.py` 中的路径；下列训练示例也不等同于上文 32 进程的历史实验。
 
 ### 准备数据与训练
 
@@ -178,7 +178,11 @@ NPROC_PER_NODE=2 bash script/run_robotwin_train.sh icl --local --disable-wandb
 NPROC_PER_NODE=2 bash script/run_robotwin_train.sh no_icl --local --disable-wandb
 ```
 
-两条训练命令按顺序分别运行。示例显式关闭 W&B；如需在线日志，配置自己的 W&B 认证后去掉 `--disable-wandb`。可追加 `--num-steps 8000` 修改预算，或先加 `--dry-run` 查看启动参数。
+两条训练命令按顺序分别运行。示例显式关闭 W&B；如需在线日志，配置自己的 W&B 认证后加 `--enable-wandb`（阿里云 DLC 平台不支持 W&B，需保持 `--disable-wandb`）。完整的 2 卡本地与 16/32 卡 DLC（全局批量 64）训练策略及命令见 [docs/TRAIN.md](docs/TRAIN.md)。
+
+在两张 96 GiB PPU-ZW810E 上，本地 ICL 训练使用 `--batch-size 1 --gradient-accumulation-steps 1` 时，每张卡默认保留最多 24 GiB 的 FP32 AdamW 动量，减少每步的主机与设备间传输。启动日志会显示每张卡的预算。设置 `ROBOTWIN_OPT_RESIDENT_MOMENT_GIB=0` 可恢复全部动量卸载到 CPU。
+
+在上述配置下实测 30 步，每 5 步验证 1 个批次，每 10 步保存完整检查点。端到端用时从 22 分 09 秒降至 17 分 18 秒（1.28 倍，扣除测试脚本清理检查点的耗时），第 6–30 步的平均训练用时从 22.94 秒降至 13.14 秒。两组运行逐步记录的损失、梯度范数和验证结果完全一致。
 
 ### 闭环评测
 
