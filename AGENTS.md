@@ -2,6 +2,9 @@
 
 ## Documentation
 - Training tactics, hardware profiles, and canonical launch commands live in `docs/TRAIN.md`. Consult it before modifying training configs or constructing launch commands.
+- network architecture docs live in `docs/architecture/`:
+  - `docs/architecture/00_base_zerowam_icl.md`: Baseline Zero-WAM ICL architecture (`WanICLTransformer3DModel`), attention/masking rules, inference lifecycle, and verified RoboTwin baseline validation metrics.
+  - `docs/architecture/01_stage1_timestep_correspondence_v2r.md`: Stage-1 upgrade specification for the timestep-based Vid2Robot correspondence awareness module (`Vid2RobotCrossAttention`) on top of the baseline.
 
 ## Configuration Hierarchy
 - Keep configs concise by inheriting shared entries via `deepcopy`:
