@@ -200,10 +200,10 @@ CUDA_VISIBLE_DEVICES=0 PORT=29056 bash evaluation/robotwin/launch_server.sh
 export ROBOTWIN_ROOT=/path/to/RoboTwin
 export SERVER_HOST=127.0.0.1
 CUDA_VISIBLE_DEVICES=1 USE_ICL=1 ICL_SOURCE=robot \
-  TARGET_TEXT_CFG=1 ICL_CFG=5 ICL_SEED=42 SEED=0 TEST_NUM=100 PORT=29056 \
+  USE_TARGET_TEXT=1 TARGET_TEXT_CFG=1 ICL_CFG=5 ICL_SEED=42 SEED=0 TEST_NUM=100 PORT=29056 \
   bash evaluation/robotwin/launch_client.sh ./results/robot_icl open_microwave
 ```
 
-评测无 ICL 对照时，先将服务器切换到**无 ICL 训练得到的检查点**，再用 `USE_ICL=0` 和独立结果目录运行相同任务与种子。若客户端无法访问服务器上的示范文件，可设置 `DEMO_FILES_ON_SERVER=1`。逐回合记录与汇总结果分别写入 `episodes.jsonl` 和 `res.json`。
+评测无 ICL 对照（读取目标文本 prompt，可按需设 `TARGET_TEXT_CFG > 1` 开启文本 CFG）时，先将服务器切换到**无 ICL 训练得到的检查点**，再用 `USE_ICL=0 USE_TARGET_TEXT=1` 和独立结果目录运行相同任务与种子；如需做“纯 ICL 无目标文本”消融，则显式设 `USE_TARGET_TEXT=0`。若客户端无法访问服务器上的示范文件，可设置 `DEMO_FILES_ON_SERVER=1`。逐回合记录与汇总结果分别写入 `episodes.jsonl` 和 `res.json`。
 
 评测需固定仿真版本及成功判据。[安装文档](INSTALL.md#zero-wam-evaluation-protocol)记录了沿用 Zero-WAM 的 `move_stapler_pad`、`stamp_seal` 判据调整；两组应使用相同协议，并与未经调整的 RoboTwin 结果区分。

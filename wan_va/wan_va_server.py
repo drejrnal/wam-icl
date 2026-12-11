@@ -41,6 +41,47 @@ from .utils import (
 )
 
 
+def resolve_icl_conditioning(
+    *,
+    use_icl: bool,
+    icl_guidance_scale: float,
+    use_target_text: bool,
+    target_text_guidance_scale: float,
+) -> dict:
+    """Resolve explicit ICL / target-text conditioning and mutually exclusive CFG.
+
+    - ``use_icl`` enables loading/attending to the demonstration cache.
+    - ``use_target_text`` chooses between the real target prompt and ``empty_text_emb``.
+    - ``icl_guidance_scale > 1`` (when ``use_icl=True``) activates 2-branch ICL CFG.
+    - Otherwise ``target_text_guidance_scale > 1`` (when ``use_target_text=True``)
+      activates 2-branch target-text CFG.
+    """
+    use_icl = bool(use_icl)
+    use_target_text = bool(use_target_text)
+    icl_scale = float(icl_guidance_scale)
+    text_scale = float(target_text_guidance_scale)
+    if icl_scale < 0:
+        raise ValueError(f"icl_guidance_scale must be >= 0, got {icl_scale}")
+    if text_scale < 0:
+        raise ValueError(
+            f"target_text_guidance_scale must be >= 0, got {text_scale}; "
+            "use use_target_text=False to disable target prompt conditioning"
+        )
+
+    use_icl_cfg = use_icl and icl_scale > 1.0
+    target_text_cfg_active = (
+        (not use_icl_cfg) and use_target_text and text_scale > 1.0
+    )
+    return {
+        "use_icl": use_icl,
+        "use_target_text": use_target_text,
+        "icl_guidance_scale": icl_scale,
+        "target_text_guidance_scale": text_scale,
+        "use_icl_cfg": use_icl_cfg,
+        "target_text_cfg_active": target_text_cfg_active,
+    }
+
+
 class VA_Server:
 
     def __init__(self, job_config):
@@ -595,12 +636,21 @@ class VA_Server:
         use_icl,
         icl_video_path,
         icl_latent_path,
-        video_guidance_scale,
+        target_text_guidance_scale,
         icl_guidance_scale,
+        use_target_text=True,
         icl_text_emb_path="",
     ):
-        if not prompt:
-            raise ValueError("Robotwin ICL inference requires a prompt")
+        cond = resolve_icl_conditioning(
+            use_icl=use_icl,
+            icl_guidance_scale=icl_guidance_scale,
+            target_text_guidance_scale=target_text_guidance_scale,
+            use_target_text=use_target_text,
+        )
+        if cond["use_target_text"] and not prompt:
+            raise ValueError(
+                "Robotwin ICL inference requires a prompt when use_target_text=True"
+            )
         self.chunk_idx = 0
         self.init_latent = None
         self.last_predicted_latents = None
@@ -632,27 +682,39 @@ class VA_Server:
         ).reshape(-1, 1, 1)
         self.action_norm_method = self.job_config.action_norm_method
 
-        self.prompt_embeds, self.negative_prompt_embeds = self.encode_prompt(
-            prompt=prompt,
-            negative_prompt="",
-            do_classifier_free_guidance=True,
-            max_sequence_length=512,
-            device=self.device,
-            dtype=self.dtype,
-        )
+        if prompt:
+            self.prompt_embeds, self.negative_prompt_embeds = self.encode_prompt(
+                prompt=prompt,
+                negative_prompt="",
+                do_classifier_free_guidance=True,
+                max_sequence_length=512,
+                device=self.device,
+                dtype=self.dtype,
+            )
+        elif self.empty_text_emb is not None:
+            self.prompt_embeds = self.empty_text_emb.clone()
+            self.negative_prompt_embeds = self.empty_text_emb.clone()
+        else:
+            self.prompt_embeds, self.negative_prompt_embeds = self.encode_prompt(
+                prompt="",
+                negative_prompt="",
+                do_classifier_free_guidance=True,
+                max_sequence_length=512,
+                device=self.device,
+                dtype=self.dtype,
+            )
         if self.empty_text_emb is not None:
             self.negative_prompt_embeds = self.empty_text_emb.clone()
-        self.use_icl = bool(use_icl)
-        self.video_guidance_scale = float(video_guidance_scale)
-        self.icl_guidance_scale = float(icl_guidance_scale)
-        self.use_icl_cfg = self.use_icl and self.icl_guidance_scale > 1.0
-        self.target_text_cfg_active = (
-            not self.use_icl_cfg and self.video_guidance_scale > 1.0
-        )
+        self.use_icl = cond["use_icl"]
+        self.use_target_text = cond["use_target_text"]
+        self.target_text_guidance_scale = cond["target_text_guidance_scale"]
+        self.icl_guidance_scale = cond["icl_guidance_scale"]
+        self.use_icl_cfg = cond["use_icl_cfg"]
+        self.target_text_cfg_active = cond["target_text_cfg_active"]
         self.target_prompt_embeds = (
-            self.negative_prompt_embeds
-            if self.video_guidance_scale < 0
-            else self.prompt_embeds
+            self.prompt_embeds
+            if self.use_target_text
+            else self.negative_prompt_embeds
         )
         if self.use_icl:
             if icl_text_emb_path:
@@ -817,7 +879,7 @@ class VA_Server:
                     )
                 elif self.target_text_cfg_active:
                     noise_cond, noise_uncond = noise.chunk(2, dim=1)
-                    noise = noise_uncond + self.video_guidance_scale * (
+                    noise = noise_uncond + self.target_text_guidance_scale * (
                         noise_cond - noise_uncond
                     )
                 noise = data_seq_to_patch(
@@ -906,8 +968,9 @@ class VA_Server:
         use_icl=False,
         icl_video_path="",
         icl_latent_path="",
-        video_guidance_scale=None,
+        target_text_guidance_scale=None,
         icl_guidance_scale=None,
+        use_target_text=None,
         icl_text_emb_path="",
     ):
         if self.use_icl_model:
@@ -916,12 +979,17 @@ class VA_Server:
                 use_icl,
                 icl_video_path,
                 icl_latent_path,
-                self.job_config.guidance_scale
-                if video_guidance_scale is None
-                else video_guidance_scale,
+                self.job_config.target_text_guidance_scale
+                if target_text_guidance_scale is None
+                else target_text_guidance_scale,
                 self.job_config.icl_guidance_scale
                 if icl_guidance_scale is None
                 else icl_guidance_scale,
+                use_target_text=(
+                    self.job_config.use_target_text
+                    if use_target_text is None
+                    else use_target_text
+                ),
                 icl_text_emb_path=icl_text_emb_path,
             )
         logger.info('Reset.')
@@ -1166,8 +1234,12 @@ class VA_Server:
                     icl_video_path=obs.get("icl_video_path", ""),
                     icl_latent_path=obs.get("icl_latent_path", ""),
                     icl_text_emb_path=obs.get("icl_text_emb_path", ""),
-                    video_guidance_scale=obs.get(
-                        "video_guidance_scale", self.job_config.guidance_scale
+                    use_target_text=obs.get(
+                        "use_target_text", self.job_config.use_target_text
+                    ),
+                    target_text_guidance_scale=obs.get(
+                        "target_text_guidance_scale",
+                        self.job_config.target_text_guidance_scale,
                     ),
                     icl_guidance_scale=obs.get(
                         "icl_guidance_scale", self.job_config.icl_guidance_scale

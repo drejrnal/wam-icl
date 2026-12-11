@@ -47,6 +47,11 @@ case "${USE_ICL:-1}" in
   0|false) icl_flag=--no-use-icl ;;
   *) echo 'USE_ICL must be 1/true or 0/false' >&2; exit 2 ;;
 esac
+case "${USE_TARGET_TEXT:-1}" in
+  1|true) target_text_flag=--use-target-text ;;
+  0|false) target_text_flag=--no-use-target-text ;;
+  *) echo 'USE_TARGET_TEXT must be 1/true or 0/false' >&2; exit 2 ;;
+esac
 icl_args=("$icl_flag" --icl_source "${ICL_SOURCE:-robot}"
   --icl_robot_manifest "${ICL_ROBOT_MANIFEST:-/mnt/oss_models/va_wam_icl/zero-wam/robotwin_demo/icl_demo_train/manifest.json}"
   --icl_text_root "${ICL_TEXT_ROOT:-/mnt/oss_models/va_wam_icl/zero-wam/robotwin_latents/robotwin_clean/training/text_embeddings}"
@@ -92,7 +97,8 @@ for i in "${!TASKS[@]}"; do
     --host "${SERVER_HOST:-127.0.0.1}" \
     --port "${port}" \
     --save_root "${task_save_root}" \
-    --video_guidance_scale "${TARGET_TEXT_CFG}" \
+    "${target_text_flag}" \
+    --target_text_guidance_scale "${TARGET_TEXT_CFG}" \
     --action_guidance_scale 1 \
     --icl_guidance_scale "${ICL_CFG}" \
     --icl_human_video_map "${ICL_HUMAN_VIDEO_MAP}" \

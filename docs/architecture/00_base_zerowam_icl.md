@@ -181,12 +181,36 @@ In `wan_va/wan_va_server.py` + `evaluation/robotwin/eval_policy_client_openpi.py
 1. **Episode Start (`reset = True`, `eval_policy_client_openpi.py:653-657` $\to$ `wan_va_server.py:1162-1176`):**
    - Calls `_reset()` $\to$ `_reset_icl()` $\to$ `_cache_icl_context()`.
    - Clears old caches, encodes target `prompt` with UMT5, and runs the full ICL demonstration once through all 30 blocks (`update_cache = 1`, `text_emb = icl_text_emb`) to store persistent `ICL_CACHE_TYPE = 2` K/V entries in every block's `attn1`.
-   - **CFG Note (`wan_va_server.py:648-656`):** `use_icl_cfg = use_icl and icl_guidance_scale > 1.0` (`ICL_CFG = 5`) and `target_text_cfg_active = (not use_icl_cfg) and video_guidance_scale > 1.0` are mutually exclusive for video (actions never use CFG). If `video_guidance_scale < 0`, `target_prompt_embeds` is replaced with `empty_text_emb`.
+   - **CFG Note (`wan_va_server.py` `resolve_icl_conditioning`):** `use_icl` (demo cache) and `use_target_text` (real `prompt` vs `empty_text_emb`, default `True`) are explicit booleans. `use_icl_cfg = use_icl and icl_guidance_scale > 1.0` (`ICL_CFG = 5`) and `target_text_cfg_active = (not use_icl_cfg) and use_target_text and target_text_guidance_scale > 1.0` (`TARGET_TEXT_CFG = 1`) are mutually exclusive for video (actions never use CFG). Negative scales are rejected; disable target prompt conditioning explicitly via `use_target_text = False` (`USE_TARGET_TEXT=0`).
 2. **Chunk Generation (`reset = False, compute_kv_cache = False`, `wan_va_server.py:753-863`):**
    - Runs `50` video denoising steps (at `chunk_idx == 0`, frame `0` is clamped to clean `self.init_latent` at `t = 0`), caching the predicted video chunk (`PREDICTION_CACHE_TYPE = 1`) on the final `t = 0` pass.
    - Runs `50` action denoising steps (`mode = "forward_action_only"`, reading cached video K/V), returning the post-processed action chunk.
 3. **Post-Execution Observation Update (`compute_kv_cache = True`, `wan_va_server.py:865-901`):**
    - Drops temporary `PREDICTION_CACHE_TYPE` entries, encodes the real executed camera observations, and appends clean video + action K/V as `OBSERVATION_CACHE_TYPE = 0` while preserving persistent `ICL_CACHE_TYPE = 2` entries for the entire episode (`clear_prediction_cache`, `icl_model.py:748-762`).
+
+### 7.1 Conditioning & CFG Truth Table (`resolve_icl_conditioning`)
+
+All video-stream conditioning combinations are controlled by four orthogonal parameters (`use_icl` / `USE_ICL`, `icl_guidance_scale` / `ICL_CFG`, `use_target_text` / `USE_TARGET_TEXT`, and `target_text_guidance_scale` / `TARGET_TEXT_CFG`; both guidance scales must be $\ge 0$):
+
+**Dual-Branch CFG Combinations** ($v = v_{\text{uncond}} + s \cdot (v_{\text{cond}} - v_{\text{uncond}})$):
+
+| `use_icl` | `icl_guidance_scale` (`ICL_CFG`) | `use_target_text` | `target_text_guidance_scale` (`TARGET_TEXT_CFG`) | Active CFG (scale $s$) | Branch 0 ($v_{\text{cond}}$, `seq_id = 0`) | Branch 1 ($v_{\text{uncond}}$, `seq_id = 1`) |
+|---|---|---|---|---|---|---|
+| `True` | `> 1.0` | `True` | `>= 0` | ICL CFG (`ICL_CFG`) | Demo + prompt | No demo + prompt |
+| `True` | `> 1.0` | `False` | `>= 0` | ICL CFG (`ICL_CFG`) | Demo + empty text | No demo + empty text |
+| `True` | `<= 1.0` | `True` | `> 1.0` | Text CFG (`TARGET_TEXT_CFG`) | Demo + prompt | No demo + empty text |
+| `False` | any (`>= 0`) | `True` | `> 1.0` | Text CFG (`TARGET_TEXT_CFG`) | No demo + prompt | No demo + empty text |
+
+**Single-Branch Combinations (No CFG, `seq_id = 0` only):**
+
+| `use_icl` | `icl_guidance_scale` (`ICL_CFG`) | `use_target_text` | `target_text_guidance_scale` (`TARGET_TEXT_CFG`) | Single Branch (`seq_id = 0`) |
+|---|---|---|---|---|
+| `True` | `<= 1.0` | `True` | `<= 1.0` | Demo + prompt |
+| `True` | `<= 1.0` | `False` | `>= 0` | Demo + empty text |
+| `False` | any (`>= 0`) | `True` | `<= 1.0` | No demo + prompt |
+| `False` | any (`>= 0`) | `False` | `>= 0` | No demo + empty text |
+
+> **Note:** When `use_icl = True`, `icl_guidance_scale <= 1.0`, `use_target_text = True`, and `target_text_guidance_scale > 1.0`, Branch 1 (`seq_id = 1`) cannot attend to the persistent ICL cache (`seq_id = 0`), so Text CFG effectively drops both demo and prompt in the unconditional branch. Actions always run single-branch (`seq_id = 0`, no CFG).
 
 ---
 

@@ -1,10 +1,11 @@
 from types import SimpleNamespace
 
+import pytest
 import torch
 
 from wan_va.configs.va_robotwin_cfg import va_robotwin_cfg
 from wan_va.modules.icl_model import PREDICTION_CACHE_TYPE
-from wan_va.wan_va_server import VA_Server
+from wan_va.wan_va_server import VA_Server, resolve_icl_conditioning
 
 
 class _Scheduler:
@@ -144,3 +145,110 @@ def test_icl_cfg_does_not_duplicate_observed_action_branch():
     assert video_call[2]["latent_res_lst"]["noisy_latents"].shape[2] == 4
     assert action_call[2]["action_res_lst"]["noisy_latents"].shape[2] == 2
     assert torch.all(action_call[2]["current_seq_ids"] == 0)
+
+
+@pytest.mark.parametrize(
+    "use_icl,icl_cfg,use_target_text,text_cfg,expect_icl_cfg,expect_text_cfg",
+    [
+        # Dual-branch CFG combinations
+        (True, 5.0, True, 1.0, True, False),
+        (True, 5.0, True, 3.0, True, False),
+        (True, 5.0, False, 1.0, True, False),
+        (True, 1.0, True, 5.0, False, True),
+        (False, 5.0, True, 5.0, False, True),
+        # Single-branch combinations
+        (True, 1.0, True, 1.0, False, False),
+        (True, 1.0, False, 5.0, False, False),
+        (False, 5.0, True, 1.0, False, False),
+        (False, 1.0, False, 5.0, False, False),
+    ],
+)
+def test_resolve_icl_conditioning_truth_table(
+    use_icl, icl_cfg, use_target_text, text_cfg, expect_icl_cfg, expect_text_cfg
+):
+    cond = resolve_icl_conditioning(
+        use_icl=use_icl,
+        icl_guidance_scale=icl_cfg,
+        use_target_text=use_target_text,
+        target_text_guidance_scale=text_cfg,
+    )
+    assert cond["use_icl"] is use_icl
+    assert cond["use_target_text"] is use_target_text
+    assert cond["use_icl_cfg"] is expect_icl_cfg
+    assert cond["target_text_cfg_active"] is expect_text_cfg
+    assert not (cond["use_icl_cfg"] and cond["target_text_cfg_active"])
+
+
+def test_resolve_icl_conditioning_rejects_negative_scales():
+    with pytest.raises(ValueError, match="target_text_guidance_scale"):
+        resolve_icl_conditioning(
+            use_icl=True,
+            icl_guidance_scale=5.0,
+            use_target_text=True,
+            target_text_guidance_scale=-1.0,
+        )
+    with pytest.raises(ValueError, match="icl_guidance_scale"):
+        resolve_icl_conditioning(
+            use_icl=True,
+            icl_guidance_scale=-1.0,
+            use_target_text=True,
+            target_text_guidance_scale=1.0,
+        )
+
+
+def test_pack_icl_cfg_text_and_icl_branches():
+    prompt_emb = torch.ones(1, 2, 8)
+    empty_emb = torch.zeros(1, 2, 8)
+
+    def _run_pack(use_icl, icl_cfg, use_target_text, text_cfg):
+        server = _mock_server()
+        cond = resolve_icl_conditioning(
+            use_icl=use_icl,
+            icl_guidance_scale=icl_cfg,
+            use_target_text=use_target_text,
+            target_text_guidance_scale=text_cfg,
+        )
+        server.prompt_embeds = prompt_emb
+        server.negative_prompt_embeds = empty_emb
+        server.use_icl = cond["use_icl"]
+        server.use_target_text = cond["use_target_text"]
+        server.icl_guidance_scale = cond["icl_guidance_scale"]
+        server.target_text_guidance_scale = cond["target_text_guidance_scale"]
+        server.use_icl_cfg = cond["use_icl_cfg"]
+        server.target_text_cfg_active = cond["target_text_cfg_active"]
+        server.target_prompt_embeds = (
+            prompt_emb if server.use_target_text else empty_emb
+        )
+        data = torch.zeros(1, 48, 2, 1, 1)
+        return server._prepare_icl_stream(data, 100.0, "video", PREDICTION_CACHE_TYPE)
+
+    # ICL CFG + target text -> 2 branches, both read prompt
+    icl_with_text = _run_pack(True, 5.0, True, 1.0)
+    assert icl_with_text["latent_res_lst"]["noisy_latents"].shape[2] == 4
+    assert torch.equal(icl_with_text["text_emb"], torch.cat([prompt_emb, prompt_emb], dim=1))
+
+    # ICL CFG without target text -> 2 branches, both read empty text
+    icl_no_text = _run_pack(True, 5.0, False, 1.0)
+    assert icl_no_text["latent_res_lst"]["noisy_latents"].shape[2] == 4
+    assert torch.equal(icl_no_text["text_emb"], torch.cat([empty_emb, empty_emb], dim=1))
+
+    # No ICL + Text CFG -> 2 branches: branch 0 reads prompt, branch 1 reads empty text
+    text_cfg = _run_pack(False, 5.0, True, 5.0)
+    assert text_cfg["latent_res_lst"]["noisy_latents"].shape[2] == 4
+    assert torch.equal(text_cfg["text_emb"], torch.cat([prompt_emb, empty_emb], dim=1))
+
+    # No ICL + target text (no CFG) -> 1 branch reading prompt
+    single_text = _run_pack(False, 5.0, True, 1.0)
+    assert single_text["latent_res_lst"]["noisy_latents"].shape[2] == 2
+    assert torch.equal(single_text["text_emb"], prompt_emb)
+
+    # No ICL + no target text -> 1 branch reading empty text even if text_cfg > 1
+    single_empty = _run_pack(False, 5.0, False, 5.0)
+    assert single_empty["latent_res_lst"]["noisy_latents"].shape[2] == 2
+    assert torch.equal(single_empty["text_emb"], empty_emb)
+
+
+def test_robotwin_cfg_target_text_defaults():
+    assert va_robotwin_cfg.use_target_text is True
+    assert va_robotwin_cfg.target_text_guidance_scale == 1.0
+    assert va_robotwin_cfg.icl_guidance_scale == 5.0

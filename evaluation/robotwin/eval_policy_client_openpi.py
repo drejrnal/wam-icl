@@ -363,7 +363,8 @@ def main(usr_args):
     ckpt_setting = usr_args["ckpt_setting"]
     save_root = usr_args["save_root"]
     policy_name = usr_args["policy_name"]
-    video_guidance_scale = usr_args["video_guidance_scale"]
+    use_target_text = bool(usr_args["use_target_text"])
+    target_text_guidance_scale = usr_args["target_text_guidance_scale"]
     action_guidance_scale = usr_args["action_guidance_scale"]
     icl_guidance_scale = usr_args["icl_guidance_scale"]
     icl_seed_value = usr_args.get("icl_seed")
@@ -498,7 +499,8 @@ def main(usr_args):
                                    video_size=video_size,
                                    instruction_type=instruction_type,
                                    save_visualization=True,
-                                   video_guidance_scale=video_guidance_scale,
+                                   use_target_text=use_target_text,
+                                   target_text_guidance_scale=target_text_guidance_scale,
                                    action_guidance_scale=action_guidance_scale,
                                    icl_guidance_scale=icl_guidance_scale)
     suc_nums.append(suc_num)
@@ -541,8 +543,9 @@ def eval_policy(task_name,
                 video_size=None,
                 instruction_type=None,
                 save_visualization=False,
-                video_guidance_scale=5.0,
-                action_guidance_scale=5.0,
+                use_target_text=True,
+                target_text_guidance_scale=1.0,
+                action_guidance_scale=1.0,
                 icl_guidance_scale=5.0):
     print(f"\033[34mTask Name: {args['task_name']}\033[0m")
     print(f"\033[34mPolicy Name: {args['policy_name']}\033[0m")
@@ -648,11 +651,17 @@ def eval_policy(task_name,
                 icl_fields = {'icl_video_path': video,
                               'icl_latent_path': resolve_icl_latent_path(video, args['icl_latent_root'])}
                 demo = {'icl_video_path': video}
-        print(f"[ICL] enabled={args['use_icl']} source={args['icl_source']} "
-              f"task={task_name} episode={now_id} demo={demo}", flush=True)
+        print(
+            f"[ICL] enabled={args['use_icl']} source={args['icl_source']} "
+            f"use_target_text={use_target_text} "
+            f"target_text_cfg={target_text_guidance_scale} icl_cfg={icl_guidance_scale} "
+            f"task={task_name} episode={now_id} demo={demo}",
+            flush=True,
+        )
         ret = model.infer(dict(
             reset=True, prompt=prompt, save_visualization=save_visualization,
-            use_icl=args['use_icl'], video_guidance_scale=video_guidance_scale,
+            use_icl=args['use_icl'], use_target_text=use_target_text,
+            target_text_guidance_scale=target_text_guidance_scale,
             icl_guidance_scale=icl_guidance_scale, **icl_fields,
         ))
         
@@ -675,7 +684,7 @@ def eval_policy(task_name,
                 observation = TASK_ENV.get_obs()
                 first_obs = format_obs(observation, prompt)
 
-            ret = model.infer(dict(obs=first_obs, prompt=prompt, save_visualization=save_visualization, video_guidance_scale=video_guidance_scale, action_guidance_scale=action_guidance_scale)) #(TASK_ENV, model, observation)
+            ret = model.infer(dict(obs=first_obs, prompt=prompt, save_visualization=save_visualization, target_text_guidance_scale=target_text_guidance_scale, action_guidance_scale=action_guidance_scale)) #(TASK_ENV, model, observation)
             action = ret['action']
             if 'video' in ret:
                 imagined_video = ret['video']
@@ -794,7 +803,13 @@ def parse_args_and_config():
     parser.add_argument('--demo-files-on-server', action='store_true',
                         help='Demo latent/text paths refer to server storage; skip client-side existence checks.')
     parser.add_argument("--save_root", type=str, default="results/default_vis_path")
-    parser.add_argument("--video_guidance_scale", type=float, default=1.0)
+    parser.add_argument(
+        "--use-target-text",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Whether to condition target video/action on the task prompt (otherwise empty text).",
+    )
+    parser.add_argument("--target_text_guidance_scale", type=float, default=1.0)
     parser.add_argument("--action_guidance_scale", type=float, default=1.0)
     parser.add_argument("--icl_guidance_scale", type=float, default=5.0)
     parser.add_argument(

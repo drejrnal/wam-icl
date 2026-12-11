@@ -55,7 +55,24 @@ va_robotwin_cfg.obs_cam_keys = [
     'observation.images.cam_high', 'observation.images.cam_left_wrist',
     'observation.images.cam_right_wrist'
 ]
-va_robotwin_cfg.guidance_scale = float(os.environ.get("TARGET_TEXT_CFG", "-1"))
+def _parse_env_bool(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None or raw == "":
+        return default
+    lowered = raw.strip().lower()
+    if lowered in ("1", "true", "yes", "on"):
+        return True
+    if lowered in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(f"{name} must be a boolean (1/0/true/false), got {raw!r}")
+
+
+va_robotwin_cfg.use_target_text = _parse_env_bool("USE_TARGET_TEXT", True)
+va_robotwin_cfg.target_text_guidance_scale = float(
+    os.environ.get("TARGET_TEXT_CFG", "1.0")
+)
+# Kept for legacy non-ICL (_infer / i2va) paths.
+va_robotwin_cfg.guidance_scale = va_robotwin_cfg.target_text_guidance_scale
 va_robotwin_cfg.action_guidance_scale = 1
 va_robotwin_cfg.icl_guidance_scale = float(os.environ.get("ICL_CFG", "5"))
 va_robotwin_cfg.icl_rope_h = 24
